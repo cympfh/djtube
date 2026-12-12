@@ -243,11 +243,12 @@ export function createPlaylistActions({ deps, state, scheduleRender, loadTrack }
   }
 
   async function loadPlaylists() {
-    if (typeof deps.fetchPlaylists !== "function") return;
+    if (typeof deps.fetchPlaylists !== "function") return false;
     const gen = ++revision;
+    let ok = false;
     try {
       const data = await deps.fetchPlaylists();
-      if (gen !== revision) return;
+      if (gen !== revision) return false;
       state.playlists = Array.isArray(data?.playlists) ? data.playlists : [];
       if (!state.playlists.some((item) => item.id === state.playlistId)) {
         state.playlistId = state.playlists[0]?.id || "";
@@ -255,12 +256,14 @@ export function createPlaylistActions({ deps, state, scheduleRender, loadTrack }
       }
       syncListed();
       state.trackBpm = bpmMapFrom(data?.bpm);
+      ok = true;
     } catch (err) {
-      if (gen !== revision) return;
+      if (gen !== revision) return false;
       const message = err instanceof Error ? err.message : "";
       state.playlistError = message || "プレイリストを読めませんでした";
     }
     scheduleRender();
+    return ok;
   }
 
   async function mutate(work, apply, onError) {

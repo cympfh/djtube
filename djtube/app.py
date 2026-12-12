@@ -18,6 +18,7 @@ from djtube.audio import AudioError, audio_needs_cookies, clear_audio_cache, ope
 from djtube.cookies import MAX_COOKIE_BYTES, CookieError, CookieStore, cookie_path, install_store
 from djtube.ids import is_video_id, video_id_from_query
 from djtube.live import LiveHub, _publisher_address, live_seen_path, mount_live
+from djtube.remote_hub import mount_remote
 from djtube.thumbs import thumb_cache
 from djtube.paths import INDEX_PATH, PUBLIC_PREFIX, STATIC_DIR
 from djtube.playlists import PlaylistError, PlaylistStore, normalize_name, playlist_path
@@ -271,6 +272,7 @@ def create_app(
     jar = cookies if cookies is not None else CookieStore(cookie_path())
     install_store(jar)
     mount_live(app, live if live is not None else _default_live())
+    mount_remote(app)
 
     def raise_playlist(exc: PlaylistError) -> None:
         raise HTTPException(exc.status, str(exc)) from None

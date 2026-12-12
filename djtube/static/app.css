@@ -132,6 +132,18 @@ button:hover { border-color: #5c564b; }
   color: var(--muted);
 }
 
+.remote-button {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+  line-height: 0;
+  color: var(--muted);
+}
+
 .live-button {
   -webkit-touch-callout: none;
   -webkit-user-select: none;
@@ -145,6 +157,12 @@ button:hover { border-color: #5c564b; }
   display: block;
 }
 
+.remote-button svg {
+  width: 22px;
+  height: 22px;
+  display: block;
+}
+
 .midi-button[data-midi="on"],
 .live-button[data-live="on"] {
   color: #16140f;
@@ -152,9 +170,67 @@ button:hover { border-color: #5c564b; }
   border-color: var(--a);
 }
 
+.remote-button[data-remote="on"] {
+  color: #16140f;
+  background: var(--a);
+  border-color: var(--a);
+}
+
+.remote-anchor,
 .live-anchor {
   position: relative;
   flex: none;
+}
+
+.remote-panel {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 6;
+  width: min(280px, calc(100vw - 32px));
+  margin-top: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.remote-panel[hidden] { display: none; }
+
+.remote-head,
+.remote-session,
+.remote-note,
+.remote-token-label {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.remote-note:empty { display: none; }
+
+.remote-token {
+  width: 100%;
+  margin: 0;
+  padding: 4px 6px;
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text);
+  background: #100f0c;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+}
+
+.remote-panel button {
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  padding: 6px 8px;
 }
 
 .live-menu {

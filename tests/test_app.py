@@ -127,6 +127,14 @@ def test_index_uses_public_asset_prefix():
     assert "<svg" in live_button
     assert "配信を始める" not in live_button.split(">", 1)[1]
     assert 'class="sr-only" id="live-status" role="status"></p>' in html
+    assert 'id="remote-button"' in html
+    assert 'class="remote-button"' in html
+    assert 'data-remote="off"' in html
+    assert 'title="遠隔操作を始める"' in html
+    assert 'aria-label="遠隔操作"' in html
+    token_input = html.split('id="remote-token"', 1)[1].split(">", 1)[0]
+    assert "value=" not in token_input
+    assert 'class="sr-only" id="remote-status" role="status"></p>' in html
     assert 'id="live-copy-audio"' in html
     assert "音声ストリーミングURLをコピー" in html
     assert 'id="live-copy-video"' in html

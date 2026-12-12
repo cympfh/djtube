@@ -288,6 +288,7 @@ export function createLiveControl(options) {
     });
   const unschedule = options.unschedule || ((id) => clearInterval(id));
   let session = null;
+  let reported = { state: supported ? "idle" : "unsupported" };
   // Why the panel is open. null while it is closed.
   let openBy = null;
   // True after touch or pen, until a real mouse event. A tap must not open from :hover.
@@ -348,6 +349,7 @@ export function createLiveControl(options) {
   }
 
   function paint(status) {
+    reported = status || { state: "idle" };
     const wasOn = button.dataset.live === "on";
     applyLiveStatus(button, live, status, menu?.head);
     const liveNow = status?.state === "live";
@@ -636,6 +638,7 @@ export function createLiveControl(options) {
       return;
     }
     if (!pinnedId) pinnedId = id;
+    mine.id = id;
     if (typeof token === "string" && token) pinnedToken = token;
     const url = listenerUrl(prefix, id, origin);
     let recorder = null;
@@ -975,18 +978,59 @@ export function createLiveControl(options) {
 
   paint(supported ? { state: "idle" } : { state: "unsupported" });
 
+  function describe() {
+    if (session && !session.ended && session.url) {
+      const id = typeof session.id === "string" ? session.id : "";
+      return {
+        on: true,
+        id,
+        url: session.url,
+        video_url: id ? videoListenerUrl(prefix, id, origin) : `${session.url}?thumbnail=1`,
+      };
+    }
+    if (reported?.state === "error") {
+      return {
+        on: false,
+        id: "",
+        url: "",
+        video_url: "",
+        error: reported.reason || LIVE_DROPPED,
+      };
+    }
+    if (reported?.state === "starting" || (session && !session.ended)) {
+      return { on: false, id: "", url: "", video_url: "", starting: true };
+    }
+    return { on: false, id: "", url: "", video_url: "" };
+  }
+
+  function stop() {
+    if (session && !session.ended) finish(session, { state: "idle" });
+  }
+
   return {
     refresh() {
       if (!session || session.ended || !session.recorder || !session.url) return;
       paint(liveStatus(session));
     },
+    describe,
+    start,
+    stop,
   };
 }
 
 export function bindLive(options) {
   const button = options.button;
   const live = options.live;
-  if (!button || !live) return { refresh() {} };
+  if (!button || !live) {
+    return {
+      refresh() {},
+      describe() {
+        return { on: false, id: "", url: "", video_url: "" };
+      },
+      start() {},
+      stop() {},
+    };
+  }
   const origin = options.origin || (typeof location === "undefined" ? "" : location.origin);
   return createLiveControl({
     button,
