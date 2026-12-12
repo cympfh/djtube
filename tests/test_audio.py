@@ -296,8 +296,28 @@ def test_ytdlp_success_logs_path_and_cache(monkeypatch, audio_logs):
     assert again.url == source.url
     assert calls["n"] == 1
     text = _text(audio_logs)
-    assert f"video={VIDEO_ID} path=ytdlp success" in text
+    assert f"video={VIDEO_ID} path=ytdlp success client=- format=140" in text
+    assert SIGNED not in text
+    assert "sig=" not in text
     assert f"video={VIDEO_ID} path=cache success" in text
+
+
+def test_upstream_403_drops_the_cached_url(monkeypatch):
+    clear_audio_cache()
+    calls = {"n": 0}
+
+    def extract_info(ydl, url, download):
+        calls["n"] += 1
+        return {"formats": [_fmt(url=f"{SIGNED}&n={calls['n']}", format_id="140")]}
+
+    _install_ytdlp(monkeypatch, extract_info)
+    monkeypatch.setattr("djtube.audio._send", lambda client, url, headers: _Resp(403))
+    with pytest.raises(AudioError):
+        open_audio(VIDEO_ID, None)
+    failed = calls["n"]
+    assert failed == 2
+    resolve_audio(VIDEO_ID)
+    assert calls["n"] == failed + 1
 
 
 def test_open_audio_logs_upstream_status(monkeypatch, audio_logs):
