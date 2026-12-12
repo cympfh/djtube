@@ -581,24 +581,28 @@ def test_cause_is_a_flag_and_the_screen_message_stays(tmp_path, monkeypatch):
         logger.removeHandler(handler)
 
 
-def test_upstream_failure_does_not_ask_for_cookies(monkeypatch):
+def test_upstream_failure_does_not_ask_for_cookies(tmp_path, monkeypatch):
+    monkeypatch.setenv("DJTUBE_AUDIO_CACHE_DIR", str(tmp_path))
     clear_audio_cache()
     clear_audio_causes()
 
     class Wrapper(yt_dlp.YoutubeDL):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
         def extract_info(self, url, download=False):
             return {"formats": [_fmt()]}
 
     monkeypatch.setattr(yt_dlp, "YoutubeDL", Wrapper)
 
-    class Denied:
-        status_code = 403
-        headers = {}
+    def download(destination, _source):
+        destination.write_bytes(b"partial")
+        raise AudioError("音源を取得できませんでした")
 
-        def close(self):
-            return None
-
-    monkeypatch.setattr("djtube.audio._send", lambda client, url, headers: Denied())
     with pytest.raises(AudioError):
-        open_audio(VIDEO_ID, None)
+        open_audio(VIDEO_ID, None, download=download)
     assert audio_needs_cookies(VIDEO_ID) is False
+    assert list(tmp_path.iterdir()) == []

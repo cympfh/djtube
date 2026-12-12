@@ -116,7 +116,8 @@ def test_resolved_audio_is_reused_at_exactly_one_hour():
     assert calls == [VIDEO_ID, VIDEO_ID]
 
 
-def test_open_audio_retries_when_the_media_url_expires(monkeypatch):
+def test_open_audio_retries_when_the_media_url_expires(tmp_path, monkeypatch):
+    monkeypatch.setenv("DJTUBE_AUDIO_CACHE_DIR", str(tmp_path))
     clear_audio_cache()
     calls = {"n": 0}
 
@@ -124,17 +125,19 @@ def test_open_audio_retries_when_the_media_url_expires(monkeypatch):
         calls["n"] += 1
         return AudioSource(url=f"{MEDIA}&n={calls['n']}", content_type="audio/mp4", headers={})
 
-    def upstream(source, range_header, video_id):
-        assert range_header == "bytes=0-1"
-        assert video_id == VIDEO_ID
+    def download(destination, source):
         if calls["n"] == 1:
+            destination.write_bytes(b"partial")
             raise AudioExpired("音源を取得できませんでした")
-        return source.url
+        destination.write_bytes(b"0123456789")
 
     monkeypatch.setattr("djtube.audio.resolve_audio", resolve)
-    monkeypatch.setattr("djtube.audio.open_upstream", upstream)
-    assert open_audio(VIDEO_ID, "bytes=0-1").endswith("n=2")
+    opened = open_audio(VIDEO_ID, "bytes=0-1", download=download)
+    assert opened.status_code == 206
+    assert b"".join(opened.iter_bytes()) == b"01"
     assert calls["n"] == 2
+    assert (tmp_path / f"{VIDEO_ID}.m4a").read_bytes() == b"0123456789"
+    assert not (tmp_path / f".{VIDEO_ID}.m4a.partial").exists()
 
 
 def test_audio_route_proxies_bytes_and_hides_the_upstream(monkeypatch):
@@ -302,7 +305,8 @@ def test_ytdlp_success_logs_path_and_cache(monkeypatch, audio_logs):
     assert f"video={VIDEO_ID} path=cache success" in text
 
 
-def test_upstream_403_drops_the_cached_url(monkeypatch):
+def test_upstream_403_drops_the_cached_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("DJTUBE_AUDIO_CACHE_DIR", str(tmp_path))
     clear_audio_cache()
     calls = {"n": 0}
 
@@ -310,39 +314,126 @@ def test_upstream_403_drops_the_cached_url(monkeypatch):
         calls["n"] += 1
         return {"formats": [_fmt(url=f"{SIGNED}&n={calls['n']}", format_id="140")]}
 
+    def download(destination, _source):
+        destination.write_bytes(b"partial")
+        raise AudioExpired("音源を取得できませんでした")
+
     _install_ytdlp(monkeypatch, extract_info)
-    monkeypatch.setattr("djtube.audio._send", lambda client, url, headers: _Resp(403))
     with pytest.raises(AudioError):
-        open_audio(VIDEO_ID, None)
+        open_audio(VIDEO_ID, None, download=download)
     failed = calls["n"]
     assert failed == 2
+    assert not (tmp_path / f"{VIDEO_ID}.m4a").exists()
+    assert not (tmp_path / f".{VIDEO_ID}.m4a.partial").exists()
     resolve_audio(VIDEO_ID)
     assert calls["n"] == failed + 1
 
 
-def test_open_audio_logs_upstream_status(monkeypatch, audio_logs):
+def test_file_cache_hit_skips_youtube(tmp_path, monkeypatch, audio_logs):
+    monkeypatch.setenv("DJTUBE_AUDIO_CACHE_DIR", str(tmp_path))
     clear_audio_cache()
-    state = {"n": 0}
+    calls = {"download": 0}
 
     def extract_info(ydl, url, download):
-        state["n"] += 1
-        return {"formats": [_fmt(url=f"{SIGNED}&n={state['n']}", format_id="140")]}
+        calls["extract"] = calls.get("extract", 0) + 1
+        return {"formats": [_fmt(url=SIGNED, format_id="140")]}
+
+    def download(destination, source):
+        calls["download"] += 1
+        assert source.url == SIGNED
+        destination.write_bytes(b"0123456789")
 
     _install_ytdlp(monkeypatch, extract_info)
-
-    def send(client, url, headers):
-        if "n=1" in url:
-            return _Resp(403)
-        return _Resp(206)
-
-    monkeypatch.setattr("djtube.audio._send", send)
-    opened = open_audio(VIDEO_ID, None)
-    opened.close()
-    assert state["n"] == 2
+    first = open_audio(VIDEO_ID, None, download=download)
+    assert first.status_code == 200
+    assert first.response_headers()["Accept-Ranges"] == "bytes"
+    assert first.response_headers()["Content-Type"] == "audio/mp4"
+    assert "Content-Range" not in first.response_headers()
+    assert b"".join(first.iter_bytes()) == b"0123456789"
+    second = open_audio(VIDEO_ID, "bytes=2-5", download=download)
+    assert second.status_code == 206
+    headers = second.response_headers()
+    assert headers["Content-Range"] == "bytes 2-5/10"
+    assert headers["Content-Length"] == "4"
+    assert headers["Accept-Ranges"] == "bytes"
+    assert b"".join(second.iter_bytes()) == b"2345"
+    assert calls == {"extract": 1, "download": 1}
     text = _text(audio_logs)
-    assert f"video={VIDEO_ID} path=ytdlp success" in text
-    assert f"video={VIDEO_ID} path=upstream failure 403" in text
-    assert f"video={VIDEO_ID} path=upstream success 206" in text
+    assert f"video={VIDEO_ID} path=file miss" in text
+    assert f"video={VIDEO_ID} path=file hit" in text
+    assert SIGNED not in text
+    assert "sig=" not in text
+
+    client = TestClient(create_app())
+    response = client.get(f"/api/audio/{VIDEO_ID}", headers={"Range": "bytes=0-3"})
+    assert response.status_code == 206
+    assert response.content == b"0123"
+    assert response.headers["content-range"] == "bytes 0-3/10"
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-type"].startswith("audio/mp4")
+    assert SIGNED not in response.text
+    assert calls["download"] == 1
+
+
+def test_failed_download_does_not_look_complete(tmp_path, monkeypatch):
+    monkeypatch.setenv("DJTUBE_AUDIO_CACHE_DIR", str(tmp_path))
+    clear_audio_cache()
+
+    def extract_info(ydl, url, download):
+        return {"formats": [_fmt(format_id="140")]}
+
+    def download(destination, _source):
+        destination.write_bytes(b"partial")
+        raise AudioError("音源を取得できませんでした")
+
+    _install_ytdlp(monkeypatch, extract_info)
+    with pytest.raises(AudioError):
+        open_audio(VIDEO_ID, None, download=download)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_ytdlp_downloader_writes_generated_bytes(tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from djtube.audio import _download_format
+
+    body = b"generated-audio-bytes"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    destination = tmp_path / ".abcdefghijk.m4a.partial"
+    try:
+        source = AudioSource(
+            url=f"http://127.0.0.1:{server.server_address[1]}/audio",
+            content_type="audio/mp4",
+            headers={},
+        )
+        _download_format(destination, source)
+        assert destination.read_bytes() == body
+    finally:
+        server.shutdown()
+
+
+def test_unsatisfiable_range_is_416(tmp_path, monkeypatch):
+    monkeypatch.setenv("DJTUBE_AUDIO_CACHE_DIR", str(tmp_path))
+    (tmp_path / f"{VIDEO_ID}.m4a").write_bytes(b"0123456789")
+    opened = open_audio(VIDEO_ID, "bytes=20-30")
+    assert opened.status_code == 416
+    assert opened.response_headers()["Content-Range"] == "bytes */10"
+    assert b"".join(opened.iter_bytes()) == b""
 
 
 def test_upstream_logs_redirect_and_transport_text(monkeypatch, audio_logs):

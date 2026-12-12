@@ -31,7 +31,7 @@ COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 COPY --chown=appuser:appuser djtube ./djtube
 COPY --chown=appuser:appuser main.py ./
 COPY docker/install-deno.py /tmp/install-deno.py
-RUN mkdir -p /app/data && chown appuser:appuser /app/data \
+RUN mkdir -p /app/data /audio-cache && chown appuser:appuser /app/data /audio-cache \
     && python /tmp/install-deno.py \
     && rm /tmp/install-deno.py \
     && /opt/djtube/deno --version
@@ -39,7 +39,8 @@ RUN mkdir -p /app/data && chown appuser:appuser /app/data \
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH="/app" \
     DJTUBE_PLAYLISTS=/app/data/playlists.json \
-    DJTUBE_COOKIES=/app/data/cookies.txt
+    DJTUBE_COOKIES=/app/data/cookies.txt \
+    DJTUBE_AUDIO_CACHE_DIR=/audio-cache
 USER appuser
 EXPOSE 8098
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8098", "--ws-max-size", "1048576"]

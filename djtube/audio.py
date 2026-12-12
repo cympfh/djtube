@@ -8,6 +8,7 @@ download API, and the signed media URL is not returned to the browser.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -428,15 +429,200 @@ def open_upstream(source: AudioSource, range_header: str | None, video_id: str) 
         raise AudioError("音源を取得できませんでした") from None
 
 
-def open_audio(video_id: str, range_header: str | None) -> Upstream:
-    if not is_video_id(video_id):
-        raise AudioError("音源がありません", status=404)
+def audio_cache_dir() -> Path:
+    raw = os.environ.get("DJTUBE_AUDIO_CACHE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path("/audio-cache")
+
+
+def _ext_for(content_type: str) -> str:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    for ext, known in _CONTENT_TYPES.items():
+        if known == mime:
+            return ext
+    return "m4a"
+
+
+def _complete_file(video_id: str) -> Path | None:
+    directory = audio_cache_dir()
+    names = list(_PREFERRED_EXTS) + [ext for ext in _CONTENT_TYPES if ext not in _PREFERRED_EXTS]
+    for ext in names:
+        path = directory / f"{video_id}.{ext}"
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _discard(path: Path) -> None:
+    for candidate in (path, Path(str(path) + ".part")):
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _download_format(destination: Path, source: AudioSource) -> None:
+    """Write the chosen format with yt-dlp. The caller renames the file."""
+    import yt_dlp
+    from yt_dlp.downloader.http import HttpFD
+
+    ydl = yt_dlp.YoutubeDL(
+        {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "nopart": True,
+            "continuedl": False,
+            "overwrites": True,
+            "retries": 0,
+            "sleep_interval": 0,
+            "max_sleep_interval": 0,
+        }
+    )
+    ydl.to_screen = lambda *_args, **_kwargs: None
+    ydl.to_stderr = lambda *_args, **_kwargs: None
+    info = {
+        "url": source.url,
+        "http_headers": dict(source.headers),
+        "protocol": "https",
+        "ext": "m4a",
+    }
+    try:
+        result = HttpFD(ydl, ydl.params).download(str(destination), info)
+    except Exception as exc:
+        text = str(exc)
+        if "HTTP Error 403" in text or "HTTP Error 410" in text:
+            raise AudioExpired("音源を取得できませんでした") from None
+        raise AudioError("音源を取得できませんでした") from None
+    ok = result[0] if isinstance(result, tuple) else result
+    if not ok:
+        raise AudioError("音源を取得できませんでした")
+
+
+def _fill_once(video_id: str, download) -> Path:
+    source = resolve_audio(video_id)
+    ext = _ext_for(source.content_type)
+    directory = audio_cache_dir()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise AudioError("音源を取得できませんでした") from None
+    temporary = directory / f".{video_id}.{ext}.partial"
+    final = directory / f"{video_id}.{ext}"
+    _discard(temporary)
+    try:
+        download(temporary, source)
+        if not temporary.is_file() or temporary.stat().st_size <= 0:
+            raise AudioError("音源を取得できませんでした")
+        os.replace(temporary, final)
+    except AudioExpired:
+        _discard(temporary)
+        raise
+    except AudioError:
+        _discard(temporary)
+        raise
+    except Exception:
+        _discard(temporary)
+        raise AudioError("音源を取得できませんでした") from None
+    return final
+
+
+def _fill_file(video_id: str, download) -> Path:
     last_error: AudioError | None = None
     for _attempt in range(2):
-        source = resolve_audio(video_id)
         try:
-            return open_upstream(source, range_header, video_id)
+            return _fill_once(video_id, download)
         except AudioExpired as exc:
             forget_audio(video_id)
             last_error = exc
     raise last_error or AudioError("音源を取得できませんでした")
+
+
+def _parse_range(header: str | None, size: int) -> tuple[int, int, int]:
+    if not header or not header.lower().startswith("bytes="):
+        return 0, size - 1, 200
+    spec = header.split("=", 1)[1].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return 0, size - 1, 200
+    start_text, end_text = spec.split("-", 1)
+    try:
+        if start_text == "":
+            suffix = int(end_text)
+            if suffix <= 0:
+                raise ValueError
+            start = max(size - suffix, 0)
+            end = size - 1
+        else:
+            start = int(start_text)
+            end = size - 1 if end_text == "" else int(end_text)
+    except ValueError:
+        return 0, size - 1, 200
+    if start < 0 or start >= size or end < start:
+        return 0, size - 1, 416
+    end = min(end, size - 1)
+    return start, end, 206
+
+
+class FileAudio:
+    def __init__(self, path: Path, range_header: str | None):
+        self._file = path.open("rb")
+        self._size = path.stat().st_size
+        self._content_type = _CONTENT_TYPES.get(path.suffix.lstrip(".").lower(), "application/octet-stream")
+        start, end, status = _parse_range(range_header, self._size)
+        self.status_code = status
+        if status == 416:
+            self._start = 0
+            self._end = -1
+            return
+        self._start = start
+        self._end = end
+        self._file.seek(start)
+
+    def response_headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": self._content_type,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=300",
+        }
+        if self.status_code == 416:
+            headers["Content-Range"] = f"bytes */{self._size}"
+            headers["Content-Length"] = "0"
+            return headers
+        length = self._end - self._start + 1
+        headers["Content-Length"] = str(length)
+        if self.status_code == 206:
+            headers["Content-Range"] = f"bytes {self._start}-{self._end}/{self._size}"
+        return headers
+
+    def iter_bytes(self):
+        try:
+            if self.status_code == 416:
+                return
+            remaining = self._end - self._start + 1
+            while remaining > 0:
+                chunk = self._file.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self._file.close()
+
+
+def open_audio(video_id: str, range_header: str | None, *, download=_download_format) -> FileAudio:
+    if not is_video_id(video_id):
+        raise AudioError("音源がありません", status=404)
+    cached = _complete_file(video_id)
+    if cached is not None:
+        _emit(logging.INFO, video_id, "file", "hit")
+        return FileAudio(cached, range_header)
+    _emit(logging.INFO, video_id, "file", "miss")
+    path = _fill_file(video_id, download)
+    return FileAudio(path, range_header)
