@@ -38,6 +38,24 @@
           </svg>
         </button>
         <p class="sr-only" id="midi-live" role="status"></p>
+        <div class="remote-anchor" id="remote-anchor">
+          <button type="button" id="remote-button" class="remote-button" data-remote="off" title="遠隔操作を始める" aria-label="遠隔操作" aria-expanded="false" aria-controls="remote-panel">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <rect x="8" y="3.5" width="8" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+              <circle cx="12" cy="8" r="1.3" fill="currentColor" />
+              <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M10 12.5h4M10 16h4" />
+            </svg>
+          </button>
+          <div class="remote-panel" id="remote-panel" hidden>
+            <p class="remote-head" id="remote-head">遠隔操作</p>
+            <p class="remote-session" id="remote-session"></p>
+            <label class="remote-token-label" for="remote-token">トークン</label>
+            <input id="remote-token" class="remote-token" type="text" readonly spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" />
+            <button type="button" id="remote-copy">接続情報をコピー</button>
+            <p class="remote-note" id="remote-note" role="status"></p>
+          </div>
+        </div>
+        <p class="sr-only" id="remote-status" role="status"></p>
         <div class="live-anchor" id="live-anchor">
           <button type="button" id="live-button" class="live-button" data-live="off" title="配信を始める" aria-label="配信" aria-describedby="live-menu-head">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">

@@ -2361,3 +2361,24 @@ test("seq stops at the largest safe integer", async () => {
   await flush();
   assert.equal(JSON.parse(harness.sockets[1].sent[0]).seq, Number.MAX_SAFE_INTEGER);
 });
+
+test("describe reports the stream id and stop uses the same finish path", async () => {
+  const harness = setup();
+  assert.deepEqual(harness.control.describe(), { on: false, id: "", url: "", video_url: "" });
+  const pending = harness.control.start();
+  await flush();
+  assert.equal(harness.control.describe().starting, true);
+  harness.sockets[0].receive(idMessage("WXYZ"));
+  await pending;
+  await flush();
+  assert.deepEqual(harness.control.describe(), {
+    on: true,
+    id: "WXYZ",
+    url: "https://s.cympfh.cc/djtube/stream/WXYZ",
+    video_url: "https://s.cympfh.cc/djtube/stream/WXYZ?thumbnail=1",
+  });
+  harness.control.stop();
+  await flush();
+  assert.equal(harness.control.describe().on, false);
+  assert.equal(harness.ui.button.dataset.live, "off");
+});

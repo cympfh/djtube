@@ -650,17 +650,26 @@ export function createActions(deps) {
     if (resume) play(deck);
   }
 
+  function pause(deck) {
+    const deckState = deckOf(state, deck);
+    const audio = audios[deck];
+    if (!deckState?.id || (deckState.status !== "ready" && deckState.status !== "error")) return;
+    if (mediaPaused(audio)) {
+      deckState.playing = false;
+      return;
+    }
+    finishJogHear(deck, "keep");
+    audio.pause();
+    deckState.playing = false;
+    scheduleRender();
+  }
+
   function togglePlay(deck) {
     const deckState = deckOf(state, deck);
     const audio = audios[deck];
     if (!deckState?.id || (deckState.status !== "ready" && deckState.status !== "error")) return;
     if (mediaPaused(audio)) play(deck);
-    else {
-      finishJogHear(deck, "keep");
-      audio.pause();
-      deckState.playing = false;
-      scheduleRender();
-    }
+    else pause(deck);
   }
 
   function playhead(audio) {
@@ -1287,6 +1296,8 @@ export function createActions(deps) {
     onDeckReady,
     onDeckError,
     togglePlay,
+    play,
+    pause,
     pressDisc,
     cue,
     setCue,

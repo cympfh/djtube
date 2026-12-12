@@ -22,7 +22,8 @@ import { bpmText, tempoValueText } from "./bpm.js";
 import { formatRate } from "./rate.js";
 import { handleKeydown, isSearchTarget, isTypingTarget, legendGroups } from "./keys.js";
 import { bindLive } from "./live.js";
-import { createAudioBus } from "./master.js";
+import { bindRemote } from "./remote.js";
+import { createAudioBus, openAudioBus } from "./master.js";
 import { createDeckPlayer, startDeckAudio } from "./player.js";
 import { bindCookies, cookiePanelOpen } from "./cookies.js";
 import { discRotationDegrees, discSpinning, discVisible } from "./disc.js";
@@ -1203,6 +1204,27 @@ const liveControl = bindLive({
   bus: mix,
   audios,
   prefix,
+});
+
+bindRemote({
+  button: document.getElementById("remote-button"),
+  panel: document.getElementById("remote-panel"),
+  sessionNode: document.getElementById("remote-session"),
+  tokenInput: document.getElementById("remote-token"),
+  note: document.getElementById("remote-note"),
+  copyButton: document.getElementById("remote-copy"),
+  status: document.getElementById("remote-status"),
+  prefix,
+  state,
+  audios,
+  actions,
+  live: liveControl,
+  primeAudio: () => openAudioBus(mix),
+  resolveTrack: async (videoId) => {
+    const data = await fetchSearch(videoId, false);
+    const tracks = Array.isArray(data?.tracks) ? data.tracks : [];
+    return tracks.find((track) => track?.id === videoId) || null;
+  },
 });
 
 const midiControl = createMidiControl(

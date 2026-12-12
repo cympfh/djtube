@@ -1,0 +1,717 @@
+// Remote control for one open mixer page.
+// The page opts in, the server forwards a command, and the handler calls the
+// same actions the buttons use. A later convenience operation is another
+// handler registered under the same name as its server CommandSpec. This
+// file does not time a crossfade or align a transition to the beat.
+
+import { sourcePlaybackBlocked } from "./actions.js";
+import { heardBpm } from "./bpm.js";
+import { copyLiveUrl } from "./live.js";
+
+export const REMOTE_OPS = [
+  "state",
+  "playlists",
+  "load",
+  "play",
+  "pause",
+  "cue",
+  "stop",
+  "seek",
+  "volume",
+  "rate",
+  "eq",
+  "sync",
+  "crossfader",
+  "stream",
+];
+
+const STREAM_WAIT_MS = 8000;
+const MAX_RESULT_CHARS = 600_000;
+const TEXT_OFF = "遠隔操作を始める";
+const TEXT_WAIT = "接続しています";
+const TEXT_ON = "遠隔操作を受け付けています";
+const TEXT_FAIL = "サーバに接続できません";
+const TEXT_DROP = "遠隔操作が切れました";
+const TEXT_EXPIRED = "セッションの期限が切れました";
+const TEXT_CAP = "遠隔操作の上限に達しました";
+const TEXT_COPIED = "コピーしました";
+const TEXT_COPY_FAIL = "コピーできませんでした";
+const SYNC_REFUSED = "同期に入れません（BPM が無いか、測っているか、速さが範囲の外です）";
+
+const EQ_BANDS = {
+  hi: "high",
+  high: "high",
+  mid: "mid",
+  lo: "low",
+  low: "low",
+};
+
+export class RemoteError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "RemoteError";
+  }
+}
+
+export function messageOf(err) {
+  const text = err && typeof err.message === "string" ? err.message.trim() : "";
+  return text ? text.slice(0, 300) : "操作できませんでした";
+}
+
+export function remoteEnabledFromLocation(search) {
+  const params = new URLSearchParams(String(search || "").replace(/^\?/, ""));
+  return params.get("remote") === "1";
+}
+
+/** Socket URL. The token is not a query parameter. */
+export function remoteSocketUrl(prefix, origin) {
+  const path = `${prefix}/api/remote/ws`;
+  const base = String(origin || "").replace(/\/$/, "");
+  if (base.startsWith("https:")) return `wss:${base.slice("https:".length)}${path}`;
+  if (base.startsWith("http:")) return `ws:${base.slice("http:".length)}${path}`;
+  return path;
+}
+
+export function remotePageUrl(prefix, origin) {
+  const base = String(origin || "").replace(/\/$/, "");
+  return `${base}${prefix}`;
+}
+
+function roundTo(value, places) {
+  const factor = 10 ** places;
+  return Math.round(value * factor) / factor;
+}
+
+function finiteNumber(value) {
+  const numeric = Number(value);
+  return typeof numeric === "number" && Number.isFinite(numeric) ? numeric : null;
+}
+
+function mod(value, period) {
+  if (!(period > 0) || !Number.isFinite(value)) return 0;
+  const wrapped = value % period;
+  return wrapped < 0 ? wrapped + period : wrapped;
+}
+
+/**
+ * Beat position in heard time.
+ * Seconds since the last beat are mod(position - beatOffset, 60 / bpm) / rate,
+ * the same phase the sync lock uses.
+ */
+export function beatSnapshot(bpm, beatOffset, position, rate) {
+  if (typeof bpm !== "number" || !Number.isFinite(bpm) || bpm <= 0) return null;
+  if (typeof beatOffset !== "number" || !Number.isFinite(beatOffset)) return null;
+  if (typeof position !== "number" || !Number.isFinite(position)) return null;
+  const heardRate = typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? rate : 1;
+  const filePeriod = 60 / bpm;
+  const intoFile = mod(position - beatOffset, filePeriod);
+  const into = intoFile / heardRate;
+  const heardPeriod = filePeriod / heardRate;
+  const index = Math.floor((position - beatOffset) / filePeriod);
+  const until = into <= 0.0005 ? 0 : heardPeriod - into;
+  return {
+    index,
+    bar_beat: ((index % 4) + 4) % 4 + 1,
+    seconds_into_beat: roundTo(into, 3),
+    seconds_until_beat: roundTo(until, 3),
+    period: roundTo(heardPeriod, 4),
+  };
+}
+
+function mediaNumber(audio, key) {
+  try {
+    const element = audio?.audio;
+    const fromElement = element?.[key];
+    if (typeof fromElement === "number" && Number.isFinite(fromElement)) return fromElement;
+  } catch {
+    /* the element has no media yet */
+  }
+  return finiteNumber(audio?.[key]);
+}
+
+function elementPaused(audio) {
+  try {
+    const element = audio?.audio;
+    if (element && typeof element.paused === "boolean") return !!element.paused;
+  } catch {
+    /* the element has no media yet */
+  }
+  if (audio && typeof audio.paused === "boolean") return !!audio.paused;
+  return true;
+}
+
+function unit4(value) {
+  const numeric = finiteNumber(value);
+  return numeric == null ? null : roundTo(numeric, 4);
+}
+
+export function compactPlaylists(playlists) {
+  if (!Array.isArray(playlists)) return [];
+  return playlists.map((playlist) => ({
+    id: typeof playlist?.id === "string" ? playlist.id : "",
+    name: typeof playlist?.name === "string" ? playlist.name : "",
+    tracks: Array.isArray(playlist?.tracks)
+      ? playlist.tracks.map((track) => ({
+          id: typeof track?.id === "string" ? track.id : "",
+          title: typeof track?.title === "string" && track.title ? track.title : track?.id || "",
+          channel: typeof track?.channel === "string" ? track.channel : "",
+          duration: finiteNumber(track?.duration),
+        }))
+      : [],
+  }));
+}
+
+export function readDeckState(deckState, audio) {
+  const position = mediaNumber(audio, "currentTime");
+  const duration = mediaNumber(audio, "duration");
+  const measuring = deckState?.bpmMeasuring === true;
+  const bpm = !measuring && typeof deckState?.bpm === "number" && Number.isFinite(deckState.bpm) ? deckState.bpm : null;
+  const beatOffset =
+    !measuring && typeof deckState?.beatOffset === "number" && Number.isFinite(deckState.beatOffset)
+      ? deckState.beatOffset
+      : null;
+  const rate = typeof deckState?.rate === "number" && Number.isFinite(deckState.rate) ? deckState.rate : 1;
+  const error = deckState?.playError || deckState?.error || "";
+  return {
+    track: deckState?.id ? { id: deckState.id, title: deckState.title || deckState.id } : null,
+    status: deckState?.status || "empty",
+    playing: !!deckState?.id && !elementPaused(audio),
+    position: position == null ? null : roundTo(position, 3),
+    duration: duration == null ? null : roundTo(duration, 3),
+    remaining: position == null || duration == null ? null : roundTo(Math.max(0, duration - position), 3),
+    bpm,
+    heard_bpm: measuring ? null : heardBpm(bpm, rate),
+    beat_offset: beatOffset,
+    beat: measuring ? null : beatSnapshot(bpm, beatOffset, position, rate),
+    measuring,
+    volume: unit4(deckState?.volume),
+    rate: roundTo(rate, 4),
+    eq: {
+      hi: unit4(deckState?.eq?.high),
+      mid: unit4(deckState?.eq?.mid),
+      lo: unit4(deckState?.eq?.low),
+    },
+    sync: deckState?.syncing === true,
+    error: typeof error === "string" ? error : "",
+  };
+}
+
+function describeStream(live) {
+  if (!live || typeof live.describe !== "function") {
+    return { on: false, id: "", url: "", video_url: "" };
+  }
+  try {
+    return live.describe() || { on: false, id: "", url: "", video_url: "" };
+  } catch {
+    return { on: false, id: "", url: "", video_url: "" };
+  }
+}
+
+export function publicStream(stream) {
+  const body = {
+    on: stream?.on === true,
+    id: typeof stream?.id === "string" ? stream.id : "",
+    url: typeof stream?.url === "string" ? stream.url : "",
+    video_url: typeof stream?.video_url === "string" ? stream.video_url : "",
+  };
+  if (!body.on && typeof stream?.error === "string" && stream.error) body.error = stream.error;
+  return body;
+}
+
+export function readRemoteState(deps) {
+  return {
+    crossfader: unit4(deps?.state?.crossfader),
+    decks: {
+      A: readDeckState(deps?.state?.decks?.A, deps?.audios?.A),
+      B: readDeckState(deps?.state?.decks?.B, deps?.audios?.B),
+    },
+    streaming: publicStream(describeStream(deps?.live)),
+  };
+}
+
+function scrub(value, depth = 0) {
+  if (depth > 12) return null;
+  if (Array.isArray(value)) return value.slice(0, 20000).map((item) => scrub(item, depth + 1));
+  if (value && typeof value === "object") {
+    const next = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "token") continue;
+      next[key] = scrub(item, depth + 1);
+    }
+    return next;
+  }
+  return value;
+}
+
+function deckName(args) {
+  if (args?.deck !== "A" && args?.deck !== "B") throw new RemoteError("デッキは A か B です");
+  return args.deck;
+}
+
+function requireLoaded(state, deck) {
+  const deckState = state?.decks?.[deck];
+  if (!deckState?.id || deckState.status === "empty") {
+    throw new RemoteError(`デッキ ${deck} に曲が載っていません`);
+  }
+  return deckState;
+}
+
+function requireTransport(state, deck) {
+  const deckState = requireLoaded(state, deck);
+  if (deckState.status !== "ready" && deckState.status !== "error") {
+    throw new RemoteError(`デッキ ${deck} はまだ再生できません`);
+  }
+  return deckState;
+}
+
+function requireReady(state, deck) {
+  const deckState = requireLoaded(state, deck);
+  if (deckState.status !== "ready") throw new RemoteError(`デッキ ${deck} はまだ再生できません`);
+  return deckState;
+}
+
+function requireUnit(value, message) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0 || numeric > 1) throw new RemoteError(message);
+  return numeric;
+}
+
+function findPlaylist(playlists, args) {
+  const list = Array.isArray(playlists) ? playlists : [];
+  if (args.playlist_id) return list.find((item) => item?.id === args.playlist_id) || null;
+  const name = typeof args.playlist === "string" ? args.playlist : "";
+  const matches = list.filter((item) => item?.name === name);
+  if (matches.length > 1) throw new RemoteError("同じ名前のプレイリストが複数あります");
+  return matches[0] || null;
+}
+
+async function waitForStream(live, now, sleep) {
+  if (!live || typeof live.describe !== "function" || typeof live.start !== "function") {
+    throw new RemoteError("配信を操作できません");
+  }
+  const deadline = now() + STREAM_WAIT_MS;
+  let snap = live.describe() || {};
+  if (!snap.on && !snap.starting) {
+    try {
+      const pending = live.start();
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch (err) {
+      throw new RemoteError(messageOf(err));
+    }
+  }
+  for (let step = 0; step < 200 && now() <= deadline; step += 1) {
+    snap = live.describe() || {};
+    if (snap.on) return publicStream(snap);
+    if (snap.error && !snap.starting) throw new RemoteError(snap.error);
+    if (now() >= deadline) break;
+    await sleep(50);
+  }
+  snap = live.describe() || {};
+  if (snap.on) return publicStream(snap);
+  if (snap.error) throw new RemoteError(snap.error);
+  throw new RemoteError("配信を始められませんでした");
+}
+
+export function createRemoteHandlers(deps) {
+  const { state, actions } = deps;
+  const now = deps.now || (() => Date.now());
+  const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+  async function load(args) {
+    const deck = deckName(args);
+    if (args?.video) {
+      if (typeof deps.resolveTrack !== "function") throw new RemoteError("その動画は見つかりませんでした");
+      let found = null;
+      try {
+        found = await deps.resolveTrack(args.video);
+      } catch (err) {
+        throw new RemoteError(messageOf(err));
+      }
+      if (!found?.id || found.id !== args.video) throw new RemoteError("その動画は見つかりませんでした");
+      await actions.loadTrack(deck, found);
+      if (state.decks[deck].id !== found.id) throw new RemoteError("デッキに載せられませんでした");
+      return {};
+    }
+    const listed = await actions.loadPlaylists();
+    if (!listed) throw new RemoteError(state.playlistError || "プレイリストを読めませんでした");
+    const playlist = findPlaylist(state.playlists, args || {});
+    if (!playlist) throw new RemoteError("そのプレイリストがありません");
+    const track = playlist.tracks?.[args.index];
+    if (!track?.id) throw new RemoteError("その曲はありません");
+    await actions.loadTrack(deck, track);
+    if (state.decks[deck].id !== track.id) throw new RemoteError("デッキに載せられませんでした");
+    return {};
+  }
+
+  return {
+    async state() {
+      return {};
+    },
+    async playlists() {
+      const listed = await actions.loadPlaylists();
+      if (!listed) throw new RemoteError(state.playlistError || "プレイリストを読めませんでした");
+      return { playlists: compactPlaylists(state.playlists) };
+    },
+    load,
+    async play(args) {
+      const deck = deckName(args);
+      const deckState = requireTransport(state, deck);
+      if (sourcePlaybackBlocked(deckState)) {
+        throw new RemoteError(deckState.playError || deckState.error || "音源を再生できませんでした");
+      }
+      actions.play(deck);
+      if (!state.decks[deck].playing) {
+        throw new RemoteError(state.decks[deck].playError || `デッキ ${deck} を再生できませんでした`);
+      }
+      return {};
+    },
+    async pause(args) {
+      const deck = deckName(args);
+      requireTransport(state, deck);
+      actions.pause(deck);
+      if (state.decks[deck].playing) throw new RemoteError(`デッキ ${deck} を止められませんでした`);
+      return {};
+    },
+    async cue(args) {
+      const deck = deckName(args);
+      requireReady(state, deck);
+      actions.cue(deck);
+      return {};
+    },
+    async stop(args) {
+      const deck = deckName(args);
+      const deckState = requireReady(state, deck);
+      const cuePoint = finiteNumber(deckState.cue);
+      actions.pause(deck);
+      actions.seek(deck, cuePoint == null || cuePoint < 0 ? 0 : cuePoint);
+      return {};
+    },
+    async seek(args) {
+      const deck = deckName(args);
+      requireReady(state, deck);
+      const seconds = Number(args?.seconds);
+      if (!Number.isFinite(seconds) || seconds < 0) throw new RemoteError("秒数を指定してください");
+      actions.seek(deck, seconds);
+      return {};
+    },
+    async volume(args) {
+      const deck = deckName(args);
+      actions.setVolume(deck, requireUnit(args?.value, "音量は 0 から 1 です"));
+      return {};
+    },
+    async rate(args) {
+      const deck = deckName(args);
+      const value = Number(args?.value);
+      if (!Number.isFinite(value) || value < 0.5 || value > 2) {
+        throw new RemoteError("テンポは 0.50 から 2.00 です");
+      }
+      actions.setRate(deck, value);
+      return {};
+    },
+    async eq(args) {
+      const deck = deckName(args);
+      const band = EQ_BANDS[args?.band];
+      if (!band) throw new RemoteError("イコライザーのバンドは hi、mid、lo です");
+      actions.setEq(deck, band, requireUnit(args?.value, "イコライザーは 0 から 1 です"));
+      return {};
+    },
+    async sync(args) {
+      const deck = deckName(args);
+      if (typeof args?.on !== "boolean") throw new RemoteError("同期は on か off です");
+      if (!!state.decks[deck].syncing === args.on) return {};
+      actions.syncBeat(deck);
+      if (!!state.decks[deck].syncing !== args.on) throw new RemoteError(SYNC_REFUSED);
+      return {};
+    },
+    async crossfader(args) {
+      actions.setCrossfader(requireUnit(args?.value, "クロスフェーダーは 0 から 1 です"));
+      return {};
+    },
+    async stream(args) {
+      if (typeof args?.on !== "boolean") throw new RemoteError("配信は on か off です");
+      if (!args.on) {
+        if (!deps.live || typeof deps.live.stop !== "function") throw new RemoteError("配信を操作できません");
+        deps.live.stop();
+        const snap = describeStream(deps.live);
+        if (snap.on) throw new RemoteError("配信を止められませんでした");
+        return { stream: publicStream({ on: false, id: "", url: "", video_url: "" }) };
+      }
+      return { stream: await waitForStream(deps.live, now, sleep) };
+    },
+  };
+}
+
+export function registerRemoteHandler(handlers, name, fn) {
+  if (!handlers || typeof name !== "string" || !name || typeof fn !== "function") {
+    throw new TypeError("handler");
+  }
+  handlers[name] = fn;
+}
+
+export async function runRemoteCommand(handlers, op, args, readState) {
+  const handler = handlers?.[op];
+  if (typeof handler !== "function") throw new RemoteError("その操作はありません");
+  const result = await handler(args || {});
+  const body = result && typeof result === "object" ? { ...result } : {};
+  body.state = typeof readState === "function" ? readState() : null;
+  return scrub(body);
+}
+
+function closeText(code) {
+  if (code === 4411) return TEXT_EXPIRED;
+  if (code === 4429) return TEXT_CAP;
+  return TEXT_DROP;
+}
+
+function sendResult(current, socket, body) {
+  if (socket !== current) return;
+  let text = "";
+  try {
+    text = JSON.stringify(scrub(body));
+  } catch {
+    text = JSON.stringify({
+      type: "result",
+      rid: body?.rid,
+      op: body?.op,
+      ok: false,
+      error: "操作できませんでした",
+    });
+  }
+  if (text.length > MAX_RESULT_CHARS) {
+    text = JSON.stringify({
+      type: "result",
+      rid: body?.rid,
+      op: body?.op,
+      ok: false,
+      error: "応答が大きすぎます",
+    });
+  }
+  try {
+    current.send(text);
+  } catch {
+    /* onclose reports the drop */
+  }
+}
+
+export function createRemoteControl(options) {
+  const button = options.button;
+  const panel = options.panel;
+  const sessionNode = options.sessionNode;
+  const tokenInput = options.tokenInput;
+  const note = options.note;
+  const status = options.status;
+  const copyButton = options.copyButton;
+  const prefix = options.prefix || "";
+  const origin = options.origin || "";
+  const handlers = options.handlers;
+  const readState = options.readState;
+  const connectSocket = options.connectSocket;
+  const schedule =
+    options.schedule ||
+    ((fn, ms) => {
+      const id = setInterval(fn, ms);
+      if (typeof id?.unref === "function") id.unref();
+      return id;
+    });
+  const unschedule = options.unschedule || ((id) => clearInterval(id));
+  const pingMs = options.pingMs || 20000;
+  let socket = null;
+  let sessionId = "";
+  let heldToken = "";
+  let pingTimer = 0;
+
+  function stopPing() {
+    if (!pingTimer) return;
+    unschedule(pingTimer);
+    pingTimer = 0;
+  }
+
+  function paint(mode, noteText) {
+    const open = mode === "on" || mode === "wait" || mode === "error";
+    if (button.dataset.remote !== mode) button.dataset.remote = mode;
+    const title =
+      mode === "on" ? "" : mode === "wait" ? TEXT_WAIT : mode === "error" ? noteText || TEXT_DROP : TEXT_OFF;
+    if (button.title !== title) button.title = title;
+    const expanded = open ? "true" : "false";
+    if (button.getAttribute("aria-expanded") !== expanded) button.setAttribute("aria-expanded", expanded);
+    if (panel) panel.hidden = !open;
+    if (sessionNode) {
+      const line = mode === "on" && sessionId ? `セッション ${sessionId}` : "";
+      if (sessionNode.textContent !== line) sessionNode.textContent = line;
+    }
+    if (note && note.textContent !== (noteText || "")) note.textContent = noteText || "";
+    const announced = mode === "on" ? TEXT_ON : mode === "wait" ? TEXT_WAIT : mode === "error" ? noteText || TEXT_DROP : "";
+    if (status && status.textContent !== announced) status.textContent = announced;
+    if (tokenInput && mode !== "on") tokenInput.value = "";
+  }
+
+  function release(current) {
+    if (current) {
+      current.onmessage = null;
+      current.onclose = null;
+      try {
+        current.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    heldToken = "";
+    sessionId = "";
+    stopPing();
+    if (tokenInput) tokenInput.value = "";
+  }
+
+  function disconnect() {
+    const current = socket;
+    socket = null;
+    release(current);
+    paint("off", "");
+  }
+
+  function fail(current, reason) {
+    if (socket !== current) return;
+    socket = null;
+    release(current);
+    paint("error", reason);
+  }
+
+  async function onMessage(current, event) {
+    if (socket !== current || typeof event?.data !== "string") return;
+    let payload = null;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== "object") return;
+    if (payload.type === "session") {
+      if (socket !== current) return;
+      if (typeof payload.id !== "string" || typeof payload.token !== "string" || !payload.token) return;
+      sessionId = payload.id;
+      heldToken = payload.token;
+      if (tokenInput) tokenInput.value = heldToken;
+      paint("on", "");
+      return;
+    }
+    if (payload.type === "expired") {
+      fail(current, TEXT_EXPIRED);
+      return;
+    }
+    if (payload.type === "error") {
+      const reason = typeof payload.error === "string" && payload.error ? payload.error : TEXT_CAP;
+      fail(current, reason);
+      return;
+    }
+    if (payload.type === "pong" || payload.type !== "command") return;
+    let body;
+    try {
+      const result = await runRemoteCommand(handlers, payload.op, payload.args || {}, readState);
+      body = { type: "result", rid: payload.rid, op: payload.op, ok: true, ...result };
+    } catch (err) {
+      body = {
+        type: "result",
+        rid: payload.rid,
+        op: payload.op,
+        ok: false,
+        error: messageOf(err),
+      };
+      try {
+        const snapshot = readState();
+        if (snapshot && typeof snapshot === "object") body.state = snapshot;
+      } catch {
+        /* the error still goes back */
+      }
+    }
+    sendResult(current, socket, body);
+  }
+
+  function startPing(current) {
+    stopPing();
+    pingTimer = schedule(() => {
+      if (socket !== current || current.readyState !== 1) return;
+      try {
+        current.send(JSON.stringify({ type: "ping" }));
+      } catch {
+        /* onclose reports the drop */
+      }
+    }, pingMs);
+  }
+
+  function connect() {
+    disconnect();
+    paint("wait", TEXT_WAIT);
+    let opened = null;
+    try {
+      opened = connectSocket(remoteSocketUrl(prefix, origin));
+    } catch {
+      paint("error", TEXT_FAIL);
+      return;
+    }
+    if (!opened) {
+      paint("error", TEXT_FAIL);
+      return;
+    }
+    socket = opened;
+    opened.onmessage = (event) => {
+      const pending = Promise.resolve(onMessage(opened, event));
+      pending.catch(() => {});
+      return pending;
+    };
+    opened.onclose = (event) => fail(opened, closeText(event?.code));
+    startPing(opened);
+  }
+
+  button.addEventListener("click", () => {
+    const mode = button.dataset.remote;
+    if (mode === "on" || mode === "wait") {
+      disconnect();
+      return;
+    }
+    try {
+      options.primeAudio?.();
+    } catch {
+      /* streaming reports a missing audio graph itself */
+    }
+    connect();
+  });
+
+  if (copyButton) {
+    copyButton.addEventListener("click", () => {
+      if (!heldToken) return;
+      const text = `DJTUBE_REMOTE_URL=${remotePageUrl(prefix, origin)}\nDJTUBE_REMOTE_TOKEN=${heldToken}\n`;
+      const write = options.copyText || copyLiveUrl;
+      try {
+        Promise.resolve(write(text)).then(
+          () => {
+            if (socket && note) note.textContent = TEXT_COPIED;
+          },
+          () => {
+            if (socket && note) note.textContent = TEXT_COPY_FAIL;
+          },
+        );
+      } catch {
+        if (note) note.textContent = TEXT_COPY_FAIL;
+      }
+    });
+  }
+
+  paint("off", "");
+  if (options.enabled) connect();
+
+  return { connect, disconnect };
+}
+
+export function bindRemote(options) {
+  const button = options?.button;
+  if (!button) return { connect() {}, disconnect() {} };
+  const search = options.search ?? (typeof location === "undefined" ? "" : location.search);
+  const origin = options.origin ?? (typeof location === "undefined" ? "" : location.origin);
+  return createRemoteControl({
+    ...options,
+    origin,
+    handlers: options.handlers || createRemoteHandlers(options),
+    readState: options.readState || (() => readRemoteState(options)),
+    enabled: options.enabled ?? remoteEnabledFromLocation(search),
+    connectSocket: options.connectSocket || ((url) => new WebSocket(url)),
+  });
+}

@@ -278,6 +278,151 @@ location /djtube/ {
 
 切れた配信のログは標準エラーの `djtube.live`（`publish ABCD` と `end ABCD`）。塊の中身は出さない。
 
+## 遠隔操作
+
+開いている DJ 画面を、別の Linux から操作する。ページが遠隔を受け付けているあいだだけ有効で、操作はその画面のデッキとミキサーと配信に対して行う。音量もテンポもイコライザーも同期もクロスフェーダーも、画面のボタンやスライダーと同じ関数を通る。画面の表示も一緒に変わる。ログインは無い。秘密はセッションごとのトークンだけである。
+
+この節の操作は、載せた曲の再生とミキサーと配信の開始と停止と、その状態の読み取りである。数秒かけてクロスフェーダーを動かす、拍に合わせて切り替える、といった合成の操作はここには無い。足すときは、サーバの `CommandSpec` と、ブラウザの同じ名前のハンドラを 1 つずつ足す。中継は操作の中身を知らない。
+
+### 受け付け
+
+画面右上の遠隔の印を押すと受け付ける。もう一度押すと切れる。アドレスに `?remote=1` を付けると、開いたときに受け付ける。トークンは URL にも `localStorage` にも入れない。切るか、ページを閉じるか、セッションが切れると、そのトークンは無効になる。もう一度受け付けると新しいトークンになる。
+
+受け付けると、ページは `ws(s)://<host>/djtube/api/remote/ws`（コンテナでは `/api/remote/ws`）を開く。クエリは付けない。サーバが最初のテキストで `{"type":"session","id":"……","token":"……"}` を返す。トークンは `secrets.token_urlsafe(32)` で、この 1 通だけに書く。サーバが残すのは SHA-256 だけで、確かめるときは渡されたトークンの SHA-256 と `hmac.compare_digest` で比べる。ログにはセッション ID と操作名だけを書き、トークンも引数も書かない。nginx の `$request` も Uvicorn のアクセスログもパスとクエリだけなので、WebSocket の本文も `Authorization` も残らない。トークンを URL に付けるとアクセスログに残るので、付けても認証には使わない。
+
+パネルにセッション ID とトークンが出る。トークンは画面の人だけが見る。「接続情報をコピー」は次の 2 行をコピーする。
+
+```text
+DJTUBE_REMOTE_URL=https://s.cympfh.cc/djtube
+DJTUBE_REMOTE_TOKEN=（そのトークン）
+```
+
+ローカルなら URL は `http://127.0.0.1:8098/djtube` である。公開の nginx は配信と同じ location で WebSocket を通す。別の設定は要らない。
+
+同時に受け付けるページは 8 つまで。9 つ目は `{"type":"error","error":"遠隔操作の上限に達しました"}` のあと close `4429`。セッションは開いてから 12 時間で切れ、`{"type":"expired"}` のあと close `4411`。ページはつなぎ直さない。印をもう一度押すと新しいトークンになる。ページは 20 秒ごとに `{"type":"ping"}` を送り、サーバは `{"type":"pong"}` を返す。
+
+### HTTP
+
+呼び出しは `Authorization: Bearer <トークン>` を付ける。トークンが無いときは 401「トークンが必要です」。違うトークン、切れたセッション、期限切れは 401「セッションがありません」。成功は 200 で `{"ok":true,"op":"…","state":{…}}`。ページが操作を拒んだときは 409 で `{"ok":false,"op":"…","error":"…","state":{…}}`。形が違う操作は 400。ページが 15 秒（曲を載せる操作は 25 秒）以内に返さないときは 504「ページが応答しませんでした」。同時に待っている操作は 1 セッション 4 つまでで、超えると 429「操作が混み合っています」。`Cache-Control: no-store`。CORS は付けない。ブラウザの別オリジンからは呼ばず、スクリプトは HTTP クライアントで呼ぶ。
+
+| メソッド | パス | 役割 |
+| --- | --- | --- |
+| `GET` | `/api/remote/state` | ミキサー全体の状態 |
+| `GET` | `/api/remote/playlists` | プレイリストと曲 |
+| `POST` | `/api/remote/command` | 下の操作。本文は JSON |
+
+`POST` の本文は `{"op":"play","deck":"A"}` のように、操作名と引数を同じオブジェクトに書く。`state` と `playlists` も `POST` で送れる。パスはコンテナでは先頭の `/djtube` が無くても届く。
+
+### 操作
+
+デッキは `"A"` か `"B"`。数は真偽値では受けない。範囲の外は押し付けず 400 にする。画面のスライダーが端で止めるのとは違う。
+
+| op | 引数 | 動き |
+| --- | --- | --- |
+| `state` | なし | 下の状態を返す |
+| `playlists` | なし | ページが `/api/playlists` を読み直し、`{"playlists":[{"id","name","tracks":[{"id","title","channel","duration"}]}]}` を返す。サムネイルは付けない |
+| `load` | `deck` と、曲の指定 1 つ | デッキに載せる。載せ方は画面の LOAD と同じ `loadTrack` |
+| `play` | `deck` | 再生。曲が無い、まだ再生できない、音源エラーのときは 409 |
+| `pause` | `deck` | 一時停止。位置は動かない。すでに止まっていても成功 |
+| `cue` | `deck` | 画面の「キュー」と同じ。再生中ならキューへ戻して止まる。止まっていてキューにいないならそこへ戻る。キューで止まっているなら再生する |
+| `stop` | `deck` | 一時停止して、キュー位置へ戻す。再生は始めない |
+| `seek` | `deck`, `seconds` | その秒へ移動。0 以上、48 時間以下。曲の長さを超える分は画面のシークと同じく端で止める |
+| `volume` | `deck`, `value` | デッキ音量。0 から 1 |
+| `rate` | `deck`, `value` | テンポ。0.50 から 2.00。画面と同じく小数第 2 位へ丸め、そのデッキの同期は切れる |
+| `eq` | `deck`, `band`, `value` | `band` は `hi` / `high`、`mid`、`lo` / `low`。`value` は 0 から 1 で、0.5 が 0 dB |
+| `sync` | `deck`, `on` | `on` は真偽値。入れるときは画面の「同期」と同じ。BPM が無い、測っている、速さが範囲の外なら 409。切るときはそのときのテンポが残る。すでに希望の状態なら何もしない |
+| `crossfader` | `value` または `position` | 0 がデッキ A、1 がデッキ B。両方は書かない |
+| `stream` | `on` | `true` で配信を始める。`false` で止める。始める応答の `stream` に `id` と `url` と `video_url` がある |
+
+曲の指定は次のどれか 1 つ。
+
+- `video` は 11 文字の動画 ID
+- `url` は `watch?v=`、`youtu.be`、`shorts`、`embed`、`live`、`/v/` の動画 URL。サーバが ID に直してからページへ渡す
+- `playlist_id` と `index`。ID はプレイリストの 32 文字の 16 進。`index` は 0 からで、曲数の上限より小さい
+- `playlist` と `index`。名前は保存されている名前と一致する。同名が 2 つあるときはページが 409「同じ名前のプレイリストが複数あります」
+
+動画 ID の曲は、ページが音楽限定を外した検索でその 1 曲を取ってから載せる。見つからないときは「その動画は見つかりませんでした」。プレイリストの曲は、読み直した一覧のその行を載せる。
+
+配信を始めるのは画面の配信の印と同じ開始で、URL が決まるまで最大 8 秒待つ。すでに配信中ならその ID と URL を返す。`url` は `/stream/{ID}`、`video_url` は同じ URL に `?thumbnail=1` を付けたものである。音声グラフが無いときは「音声を配信に接続できませんでした」。
+
+### 状態
+
+`state` は次の形である。時間は秒で、小数第 3 位。`crossfader` と音量とテンポと EQ は小数第 4 位まで。
+
+```json
+{
+  "crossfader": 0.5,
+  "decks": {
+    "A": {
+      "track": {"id": "abcdefghijk", "title": "曲名"},
+      "status": "ready",
+      "playing": true,
+      "position": 12.5,
+      "duration": 180.0,
+      "remaining": 167.5,
+      "bpm": 128.04,
+      "heard_bpm": 134.4,
+      "beat_offset": 0.21,
+      "beat": {
+        "index": 26,
+        "bar_beat": 3,
+        "seconds_into_beat": 0.12,
+        "seconds_until_beat": 0.33,
+        "period": 0.446
+      },
+      "measuring": false,
+      "volume": 1.0,
+      "rate": 1.05,
+      "eq": {"hi": 0.5, "mid": 0.5, "lo": 0.5},
+      "sync": false,
+      "error": ""
+    },
+    "B": {}
+  },
+  "streaming": {"on": false, "id": "", "url": "", "video_url": ""}
+}
+```
+
+曲が無いデッキの `track` は `null` で、`status` は `empty`。長さがまだ無いときは `duration` と `remaining` は `null`。BPM を測っているあいだは `measuring` が true で、`bpm` と `beat_offset` と `beat` と `heard_bpm` は `null`。測れたあとの `beat` は、同期と同じ `mod(position - beat_offset, 60 / bpm) / rate` を聞こえる時間にしたものである。`bar_beat` は 1 から 4。`heard_bpm` は曲の BPM にテンポを掛け、小数第 1 位。`streaming.error` は配信が止まっていて理由があるときだけ付く。
+
+ページが拒むときの文は、たとえば「デッキ A に曲が載っていません」「デッキ A はまだ再生できません」「そのプレイリストがありません」「その曲はありません」。
+
+### CLI
+
+```bash
+export DJTUBE_REMOTE_URL=http://127.0.0.1:8098/djtube
+export DJTUBE_REMOTE_TOKEN='（画面のトークン）'
+uv run python -m djtube.remote state
+uv run python -m djtube.remote playlists
+uv run python -m djtube.remote load A abcdefghijk
+uv run python -m djtube.remote load B --video-url 'https://www.youtube.com/watch?v=abcdefghijk'
+uv run python -m djtube.remote load A --playlist-id '<32文字>' --index 0
+uv run python -m djtube.remote load A --playlist '名前' --index 0
+uv run python -m djtube.remote play A
+uv run python -m djtube.remote pause A
+uv run python -m djtube.remote cue A
+uv run python -m djtube.remote stop A
+uv run python -m djtube.remote seek A 30
+uv run python -m djtube.remote volume A 0.8
+uv run python -m djtube.remote rate A 1.05
+uv run python -m djtube.remote eq A hi 0.7
+uv run python -m djtube.remote sync A on
+uv run python -m djtube.remote crossfader 0.2
+uv run python -m djtube.remote stream start
+uv run python -m djtube.remote stream stop
+```
+
+`--base` と `--url` は `DJTUBE_REMOTE_URL` の代わり、`--token` は `DJTUBE_REMOTE_TOKEN` の代わりである。引数に書いたトークンはプロセス一覧に出るので、環境変数を使う。成功すると JSON を標準出力へ書く。失敗するとエラーの文を標準エラーへ書き、終了コードは 1、URL かトークンが無いときは 2。トークンを URL に含む `--base` は送らずに終わる。リダイレクトは追わない。
+
+### 実装
+
+- `djtube/remote_commands.py` が操作の形を決める。`parse_command` が通した `{op, args}` だけをページへ渡す。新しい操作は `register_command(CommandSpec(name, normalize, timeout))`。名前は `^[a-z][a-z0-9_]{0,31}$`。`timeout` は 0 より大きく 120 秒以下。組み込みの操作は外せない
+- `djtube/remote_hub.py` がセッションと WebSocket と HTTP を持つ。ページからの結果を `ok` と `state` と、あれば `playlists` と `stream` だけに整える。`token` というキーは結果から落とす。`mount_remote` を `create_app` から呼ぶ
+- `djtube/static/remote.js` が印とパネルと、操作の実行である。`createRemoteHandlers` のキーが操作名で、`registerRemoteHandler` で足せる。再生は `actions.play`、一時停止は `actions.pause`、キューは `actions.cue`、停止は一時停止してから `actions.seek`、音量は `setVolume`、テンポは `setRate`、EQ は `setEq`、同期は `syncBeat`、クロスフェーダーは `setCrossfader`、載せるのは `loadTrack`、配信は画面と同じ `start` / `stop`
+- `djtube/remote.py` が `python -m djtube.remote` のクライアントである。サーバの中継は import しない
+
+数秒のクロスフェードを足すときは、`crossfade` のような `CommandSpec` を登録し、ブラウザのハンドラで今の `setCrossfader` を時間に沿って呼ぶ。待っているあいだの `timeout` をその秒数より長くする。中継側の分岐は要らない。
+
 ## 開発
 
 ```bash
