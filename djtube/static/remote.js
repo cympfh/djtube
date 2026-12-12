@@ -1,12 +1,13 @@
 // Remote control for one open mixer page.
 // The page opts in, the server forwards a command, and the handler calls the
-// same actions the buttons use. A later convenience operation is another
-// handler registered under the same name as its server CommandSpec. This
-// file does not time a crossfade or align a transition to the beat.
+// same actions the buttons use. Timed fades and scheduled plays are extra
+// handlers: they sample the audio clock in the page and do not wait on the
+// remote client.
 
 import { sourcePlaybackBlocked } from "./actions.js";
 import { heardBpm } from "./bpm.js";
 import { copyLiveUrl } from "./live.js";
+import { barIsDue, createAutomation, otherSide, remainingTrigger } from "./ramps.js";
 
 export const REMOTE_OPS = [
   "state",
@@ -23,7 +24,13 @@ export const REMOTE_OPS = [
   "sync",
   "crossfader",
   "stream",
+  "crossfade",
+  "ramp",
+  "transition",
+  "start_at",
 ];
+
+const RAMP_MAX_SECONDS = 600;
 
 const STREAM_WAIT_MS = 8000;
 const MAX_RESULT_CHARS = 600_000;
@@ -218,7 +225,32 @@ export function publicStream(stream) {
   return body;
 }
 
+export function audioNow(deps) {
+  const time = deps?.bus?.context?.currentTime;
+  if (typeof time === "number" && Number.isFinite(time)) return time;
+  if (typeof deps?.clock === "function") {
+    const value = deps.clock();
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  if (typeof performance !== "undefined" && typeof performance.now === "function") return performance.now() / 1000;
+  return Date.now() / 1000;
+}
+
+export function audioRunning(deps) {
+  return deps?.bus?.context?.state === "running";
+}
+
+function defaultFrame(fn) {
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(fn);
+    return;
+  }
+  const id = setTimeout(fn, 16);
+  if (typeof id?.unref === "function") id.unref();
+}
+
 export function readRemoteState(deps) {
+  const motion = deps?.automation?.snapshot?.() || { ramps: [], transition: null, scheduled: [] };
   return {
     crossfader: unit4(deps?.state?.crossfader),
     decks: {
@@ -226,6 +258,10 @@ export function readRemoteState(deps) {
       B: readDeckState(deps?.state?.decks?.B, deps?.audios?.B),
     },
     streaming: publicStream(describeStream(deps?.live)),
+    audio_running: audioRunning(deps),
+    ramps: motion.ramps,
+    transition: motion.transition,
+    scheduled: motion.scheduled,
   };
 }
 
@@ -312,10 +348,77 @@ async function waitForStream(live, now, sleep) {
   throw new RemoteError("配信を始められませんでした");
 }
 
+function requireSeconds(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > RAMP_MAX_SECONDS) {
+    throw new RemoteError("秒数は 0 より大きく 600 以下です");
+  }
+  return seconds;
+}
+
+function requireThreshold(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0 || seconds > RAMP_MAX_SECONDS) {
+    throw new RemoteError("残り秒数は 0 以上 600 以下です");
+  }
+  return seconds;
+}
+
+function otherDeckName(deck) {
+  return deck === "A" ? "B" : "A";
+}
+
 export function createRemoteHandlers(deps) {
   const { state, actions } = deps;
   const now = deps.now || (() => Date.now());
   const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const automation =
+    deps.automation ||
+    createAutomation({
+      clock: () => audioNow(deps),
+      schedule: deps.scheduleFrame || defaultFrame,
+    });
+  deps.automation = automation;
+  let transitionSeq = 0;
+
+  function deckIsPlaying(deck) {
+    const audio = deps.audios?.[deck];
+    try {
+      const element = audio?.audio;
+      if (element && typeof element.paused === "boolean") return !element.paused;
+    } catch {
+      /* the element has no media yet */
+    }
+    if (audio && typeof audio.paused === "boolean") return audio.paused === false;
+    return !!state.decks?.[deck]?.playing;
+  }
+
+  function deckView(deck) {
+    const deckState = state.decks?.[deck] || {};
+    const audio = deps.audios?.[deck];
+    const position = mediaNumber(audio, "currentTime");
+    const duration = mediaNumber(audio, "duration");
+    const rate = typeof deckState.rate === "number" && Number.isFinite(deckState.rate) ? deckState.rate : 1;
+    return {
+      bpm: deckState.bpm,
+      beatOffset: deckState.beatOffset,
+      measuring: deckState.bpmMeasuring === true,
+      position,
+      rate,
+      remaining: position == null || duration == null ? null : Math.max(0, duration - position),
+    };
+  }
+
+  function startDeck(deck) {
+    const deckState = requireTransport(state, deck);
+    if (sourcePlaybackBlocked(deckState)) {
+      throw new RemoteError(deckState.playError || deckState.error || "音源を再生できませんでした");
+    }
+    actions.play(deck);
+    if (!state.decks[deck].playing) {
+      throw new RemoteError(state.decks[deck].playError || `デッキ ${deck} を再生できませんでした`);
+    }
+  }
 
   async function load(args) {
     const deck = deckName(args);
@@ -354,15 +457,7 @@ export function createRemoteHandlers(deps) {
     },
     load,
     async play(args) {
-      const deck = deckName(args);
-      const deckState = requireTransport(state, deck);
-      if (sourcePlaybackBlocked(deckState)) {
-        throw new RemoteError(deckState.playError || deckState.error || "音源を再生できませんでした");
-      }
-      actions.play(deck);
-      if (!state.decks[deck].playing) {
-        throw new RemoteError(state.decks[deck].playError || `デッキ ${deck} を再生できませんでした`);
-      }
+      startDeck(deckName(args));
       return {};
     },
     async pause(args) {
@@ -396,6 +491,7 @@ export function createRemoteHandlers(deps) {
     },
     async volume(args) {
       const deck = deckName(args);
+      automation.cancelRamp(deck, "volume");
       actions.setVolume(deck, requireUnit(args?.value, "音量は 0 から 1 です"));
       return {};
     },
@@ -412,6 +508,7 @@ export function createRemoteHandlers(deps) {
       const deck = deckName(args);
       const band = EQ_BANDS[args?.band];
       if (!band) throw new RemoteError("イコライザーのバンドは hi、mid、lo です");
+      automation.cancelRamp(deck, band);
       actions.setEq(deck, band, requireUnit(args?.value, "イコライザーは 0 から 1 です"));
       return {};
     },
@@ -424,7 +521,141 @@ export function createRemoteHandlers(deps) {
       return {};
     },
     async crossfader(args) {
+      automation.cancelCrossfade();
       actions.setCrossfader(requireUnit(args?.value, "クロスフェーダーは 0 から 1 です"));
+      return {};
+    },
+    async crossfade(args) {
+      const seconds = requireSeconds(args?.seconds);
+      const curve = args?.curve === "linear" ? "linear" : "equal-power";
+      const from = Number(state.crossfader);
+      const start = Number.isFinite(from) ? from : 0.5;
+      const to = args?.value == null ? otherSide(start) : requireUnit(args.value, "クロスフェーダーは 0 から 1 です");
+      automation.crossfade({
+        from: start,
+        to,
+        seconds,
+        curve,
+        apply: (value) => actions.setCrossfader(value),
+      });
+      return {};
+    },
+    async ramp(args) {
+      const deck = deckName(args);
+      const seconds = requireSeconds(args?.seconds);
+      const value = requireUnit(args?.value, "値は 0 から 1 です");
+      const param = args?.param === "volume" ? "volume" : EQ_BANDS[args?.param];
+      if (!param) throw new RemoteError("音量か hi、mid、lo を指定してください");
+      const from = param === "volume" ? Number(state.decks[deck].volume) : Number(state.decks[deck].eq?.[param]);
+      automation.ramp({
+        deck,
+        param,
+        from: Number.isFinite(from) ? from : param === "volume" ? 1 : 0.5,
+        to: value,
+        seconds,
+        apply: (next) => {
+          if (param === "volume") actions.setVolume(deck, next);
+          else actions.setEq(deck, param, next);
+        },
+      });
+      return {};
+    },
+    async transition(args) {
+      const incoming = deckName(args);
+      const outgoing = otherDeckName(incoming);
+      const seconds = requireSeconds(args?.seconds);
+      const curve = args?.curve === "linear" ? "linear" : "equal-power";
+      const start = args?.start !== false;
+      const sync = args?.sync !== false;
+      const killLow = args?.kill_low === true;
+      if (start) {
+        if (sync) actions.syncBeat(incoming);
+        if (!deckIsPlaying(incoming)) startDeck(incoming);
+      }
+      automation.cancelCrossfade();
+      const group = `transition-${++transitionSeq}`;
+      if (killLow) {
+        const fromLow = Number(state.decks[outgoing]?.eq?.low);
+        automation.ramp({
+          deck: outgoing,
+          param: "low",
+          group,
+          from: Number.isFinite(fromLow) ? fromLow : 0.5,
+          to: 0,
+          seconds,
+          apply: (next) => actions.setEq(outgoing, "low", next),
+        });
+      }
+      const from = Number(state.crossfader);
+      automation.crossfade({
+        from: Number.isFinite(from) ? from : 0.5,
+        to: incoming === "A" ? 0 : 1,
+        seconds,
+        curve,
+        group,
+        transition: { deck: incoming, fromDeck: outgoing, killLow },
+        apply: (value) => actions.setCrossfader(value),
+        onDone: () => {
+          if (!state.decks[outgoing]?.id) return;
+          if (state.decks[outgoing].status !== "ready" && state.decks[outgoing].status !== "error") return;
+          actions.pause(outgoing);
+        },
+      });
+      return {};
+    },
+    async start_at(args) {
+      const deck = deckName(args);
+      const watch = args?.watch === "A" || args?.watch === "B" ? args.watch : otherDeckName(deck);
+      if (watch === deck) throw new RemoteError("見るデッキは動かすデッキと別です");
+      requireTransport(state, deck);
+      if (args?.when === "bar") {
+        const view = deckView(watch);
+        const gate = barIsDue(view);
+        if (!gate.known) return { detail: "拍が分からないので予約しませんでした" };
+        if (gate.due) {
+          startDeck(deck);
+          return {};
+        }
+        automation.schedulePlay({
+          deck,
+          watch,
+          when: "bar",
+          read: () => {
+            const next = barIsDue(deckView(watch));
+            if (!next.known) return { known: false, due: false, remaining: null };
+            return next;
+          },
+          onDone: () => {
+            try {
+              startDeck(deck);
+            } catch {
+              /* the deck was not ready when the bar arrived */
+            }
+          },
+        });
+        return {};
+      }
+      const threshold = requireThreshold(args?.seconds);
+      const gate = remainingTrigger(deckView(watch).remaining, threshold);
+      if (!gate.known) return { detail: "長さが分からないので予約しませんでした" };
+      if (gate.due) {
+        startDeck(deck);
+        return {};
+      }
+      automation.schedulePlay({
+        deck,
+        watch,
+        when: "remaining",
+        threshold,
+        read: () => remainingTrigger(deckView(watch).remaining, threshold),
+        onDone: () => {
+          try {
+            startDeck(deck);
+          } catch {
+            /* the deck was not ready when the remaining time arrived */
+          }
+        },
+      });
       return {};
     },
     async stream(args) {
@@ -706,11 +937,17 @@ export function bindRemote(options) {
   if (!button) return { connect() {}, disconnect() {} };
   const search = options.search ?? (typeof location === "undefined" ? "" : location.search);
   const origin = options.origin ?? (typeof location === "undefined" ? "" : location.origin);
+  const automation =
+    options.automation ||
+    createAutomation({
+      clock: () => audioNow(options),
+      schedule: options.scheduleFrame || defaultFrame,
+    });
+  const deps = { ...options, origin, automation };
   return createRemoteControl({
-    ...options,
-    origin,
-    handlers: options.handlers || createRemoteHandlers(options),
-    readState: options.readState || (() => readRemoteState(options)),
+    ...deps,
+    handlers: options.handlers || createRemoteHandlers(deps),
+    readState: options.readState || (() => readRemoteState(deps)),
     enabled: options.enabled ?? remoteEnabledFromLocation(search),
     connectSocket: options.connectSocket || ((url) => new WebSocket(url)),
   });

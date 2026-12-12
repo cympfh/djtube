@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from typing import Any
 
 import httpx
@@ -111,6 +112,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     stream = commands.add_parser("stream", help="Start or stop the live stream.")
     stream.add_argument("action", choices=("start", "stop"))
+
+    crossfade = commands.add_parser("crossfade", help="Move the crossfader over N seconds.")
+    crossfade.add_argument("seconds", type=float)
+    crossfade.add_argument("--value", type=float, default=None)
+    crossfade.add_argument("--curve", choices=("linear", "equal-power"), default="equal-power")
+
+    ramp = commands.add_parser("ramp", help="Move a volume or EQ band over N seconds.")
+    ramp.add_argument("deck", choices=("A", "B"))
+    ramp.add_argument("param", choices=("volume", "hi", "high", "mid", "lo", "low"))
+    ramp.add_argument("value", type=float)
+    ramp.add_argument("seconds", type=float)
+
+    transition = commands.add_parser("transition", help="Start the next deck and crossfade to it.")
+    transition.add_argument("deck", choices=("A", "B"))
+    transition.add_argument("seconds", type=float)
+    transition.add_argument("--curve", choices=("linear", "equal-power"), default="equal-power")
+    transition.add_argument("--no-start", action="store_true")
+    transition.add_argument("--no-sync", action="store_true")
+    transition.add_argument("--kill-low", action="store_true")
+
+    start_at = commands.add_parser("start-at", help="Start a deck at a remaining time or the next bar.")
+    start_at.add_argument("deck", choices=("A", "B"))
+    start_at.add_argument("--watch", choices=("A", "B"))
+    start_at.add_argument("--remaining", type=float, default=None)
+    start_at.add_argument("--bar", action="store_true")
+
+    for name in ("wait", "watch"):
+        waiting = commands.add_parser(name, help="Block until a deck is near its end, or a transition ends.")
+        waiting.add_argument("--deck", choices=("A", "B"))
+        waiting.add_argument("--remaining", type=float, default=None)
+        waiting.add_argument("--transition", action="store_true")
+        waiting.add_argument("--timeout", type=float, default=3600)
+        waiting.add_argument("--interval", type=float, default=0.25)
     return parser
 
 
@@ -130,9 +164,48 @@ def command_body(args: argparse.Namespace) -> dict[str, Any]:
         return {"op": "crossfader", "value": args.value}
     if command == "stream":
         return {"op": "stream", "on": args.action == "start"}
+    if command == "crossfade":
+        body: dict[str, Any] = {"op": "crossfade", "seconds": args.seconds, "curve": args.curve}
+        if args.value is not None:
+            body["value"] = args.value
+        return body
+    if command == "ramp":
+        return {
+            "op": "ramp",
+            "deck": args.deck,
+            "param": args.param,
+            "value": args.value,
+            "seconds": args.seconds,
+        }
+    if command == "transition":
+        return {
+            "op": "transition",
+            "deck": args.deck,
+            "seconds": args.seconds,
+            "curve": args.curve,
+            "start": not args.no_start,
+            "sync": not args.no_sync,
+            "kill_low": bool(args.kill_low),
+        }
+    if command == "start-at":
+        return _start_at_body(args)
     if command == "load":
         return _load_body(args)
     raise RemoteClientError("その操作はありません")
+
+
+def _start_at_body(args: argparse.Namespace) -> dict[str, Any]:
+    if args.bar == (args.remaining is not None):
+        raise RemoteClientError("予約は残り時間か小節のどちらかです")
+    body: dict[str, Any] = {"op": "start_at", "deck": args.deck}
+    if args.watch:
+        body["watch"] = args.watch
+    if args.bar:
+        body["when"] = "bar"
+        return body
+    body["when"] = "remaining"
+    body["seconds"] = args.remaining
+    return body
 
 
 def _load_body(args: argparse.Namespace) -> dict[str, Any]:
@@ -176,6 +249,64 @@ def endpoint(base: str, command: str) -> str:
     return root + path
 
 
+def _wait_met(args: argparse.Namespace, body: object) -> bool:
+    if not isinstance(body, dict) or body.get("ok") is not True:
+        return False
+    state = body.get("state")
+    if not isinstance(state, dict):
+        return False
+    if args.transition:
+        return state.get("transition") is None
+    decks = state.get("decks")
+    deck = decks.get(args.deck) if isinstance(decks, dict) else None
+    remaining = deck.get("remaining") if isinstance(deck, dict) else None
+    if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+        return False
+    return remaining <= args.remaining
+
+
+def perform_wait(
+    client: httpx.Client,
+    base: str,
+    token: str,
+    args: argparse.Namespace,
+    *,
+    sleeper: Any = None,
+    monotonic: Any = None,
+) -> httpx.Response:
+    if not token.strip():
+        raise RemoteClientError("DJTUBE_REMOTE_TOKEN がありません", 2)
+    wants_remaining = args.deck is not None or args.remaining is not None
+    if args.transition == wants_remaining:
+        raise RemoteClientError("待ち方を指定してください")
+    if not args.transition and (args.deck is None or args.remaining is None):
+        raise RemoteClientError("待ち方を指定してください")
+    if not args.transition and (isinstance(args.remaining, bool) or args.remaining < 0):
+        raise RemoteClientError("残り秒数は 0 以上です")
+    if isinstance(args.timeout, bool) or args.timeout < 0:
+        raise RemoteClientError("待ち時間が過ぎました")
+    sleep = sleeper or time.sleep
+    clock = monotonic or time.monotonic
+    deadline = clock() + args.timeout
+    interval = 0 if args.interval is None or args.interval < 0 else args.interval
+    headers = {"authorization": f"Bearer {token.strip()}", "accept": "application/json"}
+    url = endpoint(base, "state")
+    last: httpx.Response | None = None
+    while True:
+        last = client.get(url, headers=headers)
+        try:
+            body = last.json()
+        except Exception:
+            body = None
+        if isinstance(body, dict) and body.get("ok") is True and _wait_met(args, body):
+            return last
+        if last.status_code == 401:
+            return last
+        if clock() >= deadline:
+            raise RemoteClientError("待ち時間が過ぎました")
+        sleep(interval)
+
+
 def perform(client: httpx.Client, base: str, token: str, args: argparse.Namespace) -> httpx.Response:
     if not token.strip():
         raise RemoteClientError("DJTUBE_REMOTE_TOKEN がありません", 2)
@@ -209,7 +340,13 @@ def emit(response: httpx.Response) -> int:
     return 1
 
 
-def main(argv: list[str] | None = None, *, client_factory: Any = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    client_factory: Any = None,
+    sleeper: Any = None,
+    monotonic: Any = None,
+) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
@@ -221,7 +358,10 @@ def main(argv: list[str] | None = None, *, client_factory: Any = None) -> int:
     try:
         factory = client_factory or (lambda: httpx.Client(timeout=30.0, follow_redirects=False))
         with factory() as client:
-            response = perform(client, args.base, args.token, args)
+            if args.command in {"wait", "watch"}:
+                response = perform_wait(client, args.base, args.token, args, sleeper=sleeper, monotonic=monotonic)
+            else:
+                response = perform(client, args.base, args.token, args)
     except RemoteClientError as exc:
         print(exc.message, file=sys.stderr)
         return exc.code

@@ -417,11 +417,45 @@ uv run python -m djtube.remote stream stop
 ### 実装
 
 - `djtube/remote_commands.py` が操作の形を決める。`parse_command` が通した `{op, args}` だけをページへ渡す。新しい操作は `register_command(CommandSpec(name, normalize, timeout))`。名前は `^[a-z][a-z0-9_]{0,31}$`。`timeout` は 0 より大きく 120 秒以下。組み込みの操作は外せない
-- `djtube/remote_hub.py` がセッションと WebSocket と HTTP を持つ。ページからの結果を `ok` と `state` と、あれば `playlists` と `stream` だけに整える。`token` というキーは結果から落とす。`mount_remote` を `create_app` から呼ぶ
+- `djtube/remote_hub.py` がセッションと WebSocket と HTTP を持つ。ページからの結果を `ok` と `state` と、あれば `playlists` と `stream` と `detail` だけに整える。`token` というキーは結果から落とす。`mount_remote` を `create_app` から呼ぶ
 - `djtube/static/remote.js` が印とパネルと、操作の実行である。`createRemoteHandlers` のキーが操作名で、`registerRemoteHandler` で足せる。再生は `actions.play`、一時停止は `actions.pause`、キューは `actions.cue`、停止は一時停止してから `actions.seek`、音量は `setVolume`、テンポは `setRate`、EQ は `setEq`、同期は `syncBeat`、クロスフェーダーは `setCrossfader`、載せるのは `loadTrack`、配信は画面と同じ `start` / `stop`
+- `djtube/static/ramps.js` が時間のかかるフェードと予約の計算である。位置は音声クロックの経過で決まり、遠隔の往復には依存しない
 - `djtube/remote.py` が `python -m djtube.remote` のクライアントである。サーバの中継は import しない
 
-数秒のクロスフェードを足すときは、`crossfade` のような `CommandSpec` を登録し、ブラウザのハンドラで今の `setCrossfader` を時間に沿って呼ぶ。待っているあいだの `timeout` をその秒数より長くする。中継側の分岐は要らない。
+### 時間のかかる操作
+
+`crossfade`、`ramp`、`transition`、`start_at` は受け付けた直後に応答を返す。ページがそのあと自分で進める。進み具合は `state` の `ramps`、`transition`、`scheduled` に出る。`audio_running` は `AudioContext` が `running` のときだけ true。デッキの `remaining` は曲の長さから再生位置を引いた秒である。
+
+時計は `AudioContext.currentTime` である。コンテキストが止まっているあいだ、フェードの残り時間は減らない。コンテキストがまだ無いときは `performance.now` で進み、`audio_running` は false になる。描画のたびにその時計で今の値を計算して、画面と同じ `setCrossfader`、`setVolume`、`setEq` を呼ぶ。遠隔が遅れても、次の描画は音声の時刻の位置へ飛ぶ。
+
+秒数は 0 より大きく 600 以下。`start_at` の残り時間のしきい値だけ 0 を含む。
+
+`crossfade` は `seconds` と、省略できる `value`（または `position`）と `curve`。`value` を省くと、今の位置が 0.5 より小さいときは 1（B 側）、それ以外は 0（A 側）へ向かう。中央は A 側へ向かう。`curve` の既定は `equal-power`。フェーダー位置を直線で動かす。ミキサーのゲインはもともと等パワーなので、位置を直線で動かすと聞こえる力も直線になる。`linear` はデッキ B の振幅（位置の sin）を直線で動かす。0 から 1 への半分は位置が約 0.333 になる。端の位置はどちらの曲線でも `from` と `to` のままである。
+
+新しい `crossfade` と、瞬間の `crossfader` は、走っているクロスフェードと、それに紐づいた `transition` を消す。消したときは、終わる予定だった一時停止はしない。`volume` の瞬間操作と新しい音量の `ramp` は、そのデッキの音量ランプだけを消す。`eq` も同じで、そのデッキのそのバンドだけを消す。
+
+`ramp` は `deck`、`param`（`volume` か `hi` / `mid` / `lo`）、`value`、`seconds`。値は 0 から 1 の直線である。
+
+`transition` は次に鳴らす `deck` と `seconds`。既定では `start` と `sync` が true、`kill_low` が false、`curve` が `equal-power`。`sync` が true なら、先に画面の同期を試す。入れなくても失敗にはしない。`start` が true で、そのデッキが止まっていれば `play` を呼ぶ。拍が揃うのは、同期に入ったときと、同期に入らなかったときの再生開始の吸着である。どちらも今の画面と同じである。そのあと、そのデッキ側（A なら 0、B なら 1）へ `seconds` でクロスフェードする。`kill_low` が true なら、出ていくデッキの LOW を同じ秒数で 0 まで下げる。フェードが最後まで終わったら、出ていくデッキを一時停止する。途中で `crossfader` か `crossfade` が来たら、この一時停止はしない。
+
+`start_at` は動かす `deck` と、見る `watch`（省くと相手のデッキ）。`when` が `bar` なら、見ているデッキの次の小節の頭（4 拍。今ちょうど小節頭ならその次）で `play` する。BPM か `beatOffset` が無いときと、測っているあいだは予約せず、`detail` に「拍が分からないので予約しませんでした」と書いて 200 を返す。`when` が `remaining` のときは `seconds` を見る。見ているデッキの `remaining` がそれ以下になったら `play` する。すでにそれ以下なら、その場で再生する。長さが分からないときは予約せず、「長さが分からないので予約しませんでした」と書く。見ているデッキが止まっているあいだ、小節までの残りは減らない。再生位置が小節を通り過ぎて拍が消えたら、その予約は消えて再生はしない。
+
+`state.ramps` の要素は `id`、`kind`（`crossfade`、`volume`、`eq`）、クロスフェードなら `from`、`to`、`curve`、それ以外は `deck` と `param`、それに `seconds` と `remaining`。`state.transition` は無いとき `null`。あるときは `deck`（次のデッキ）、`from_deck`、`seconds`、`remaining`、`kill_low`、`curve`。`state.scheduled` は `deck`、`watch`、`when`（`bar` か `remaining`）、`remaining`。残り時間の予約は `seconds` にしきい値を入れる。
+
+CLI は次のとおり。`wait` と `watch` は同じで、サーバの操作ではない。`state` を `interval` 秒（既定 0.25）ごとに取り、条件を満たすか、`timeout` 秒（既定 3600）を超えるか、セッションが 401 になるまで待つ。超えたら「待ち時間が過ぎました」で終了コード 1。
+
+```bash
+uv run python -m djtube.remote crossfade 8
+uv run python -m djtube.remote crossfade 8 --value 1 --curve linear
+uv run python -m djtube.remote ramp A lo 0 8
+uv run python -m djtube.remote ramp B volume 0.2 4
+uv run python -m djtube.remote transition B 8 --kill-low
+uv run python -m djtube.remote transition A 6 --no-sync --curve linear
+uv run python -m djtube.remote start-at B --watch A --remaining 30
+uv run python -m djtube.remote start-at B --bar
+uv run python -m djtube.remote wait --deck A --remaining 30
+uv run python -m djtube.remote wait --transition
+```
 
 ## 開発
 

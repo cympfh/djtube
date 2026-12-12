@@ -1219,6 +1219,7 @@ bindRemote({
   audios,
   actions,
   live: liveControl,
+  bus: mix,
   primeAudio: () => openAudioBus(mix),
   resolveTrack: async (videoId) => {
     const data = await fetchSearch(videoId, false);

@@ -251,6 +251,9 @@ def _accept_result(op: str, result: object) -> dict[str, Any]:
         stream = result.get("stream")
         if isinstance(stream, dict):
             body["stream"] = _scrub(stream)
+        detail = result.get("detail")
+        if isinstance(detail, str) and detail.strip():
+            body["detail"] = detail.strip()[:500]
         return body
     error = result.get("error")
     text = error.strip() if isinstance(error, str) else ""

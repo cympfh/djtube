@@ -248,7 +248,7 @@ test("an added handler is dispatched and an unknown operation is refused", async
     message: "その操作はありません",
   });
   assert.deepEqual(REMOTE_OPS.includes("crossfade_for"), false);
-  assert.equal(REMOTE_OPS.length, 14);
+  assert.equal(REMOTE_OPS.length, 18);
 });
 
 function fakeButton() {
