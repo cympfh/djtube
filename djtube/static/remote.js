@@ -6,7 +6,7 @@
 
 import { sourcePlaybackBlocked } from "./actions.js";
 import { heardBpm } from "./bpm.js";
-import { eqGainDb } from "./eq.js";
+import { eqGainDb, eqUnitFromDb } from "./eq.js";
 import { mixGains } from "./gains.js";
 import { copyLiveUrl } from "./live.js";
 import {
@@ -15,6 +15,7 @@ import {
   createAutomation,
   nextBarFileTime,
   otherSide,
+  rampValue,
   remainingTrigger,
 } from "./ramps.js";
 
@@ -278,6 +279,24 @@ export function readRemoteState(deps) {
   };
 }
 
+/**
+ * Stop one AudioParam without jumping back to the value from before the curve.
+ * cancelAndHoldAtTime keeps the value at `time`. Without it, cancel the
+ * events and write that value explicitly. cancelScheduledValues alone reverts.
+ */
+export function holdAudioParam(param, value, time) {
+  if (!param) return false;
+  const when = typeof time === "number" && Number.isFinite(time) ? time : 0;
+  if (typeof param.cancelAndHoldAtTime === "function") {
+    param.cancelAndHoldAtTime(when);
+    return true;
+  }
+  if (typeof param.cancelScheduledValues === "function") param.cancelScheduledValues(when);
+  if (typeof param.setValueAtTime === "function") param.setValueAtTime(value, when);
+  else if ("value" in param) param.value = value;
+  return false;
+}
+
 function scrub(value, depth = 0) {
   if (depth > 12) return null;
   if (Array.isArray(value)) return value.slice(0, 20000).map((item) => scrub(item, depth + 1));
@@ -439,67 +458,138 @@ export function createRemoteHandlers(deps) {
     }
   }
 
-  function stopAudioAutomation() {
-    const time = audioNow(deps);
-    if (time == null) return;
-    for (const deck of ["A", "B"]) {
-      const level = deps.audios?.[deck]?.mixParam?.();
-      if (level?.cancelScheduledValues) level.cancelScheduledValues(time);
-      for (const band of ["high", "mid", "low"]) {
-        const eq = deps.audios?.[deck]?.eqParam?.(band);
-        if (eq?.cancelScheduledValues) eq.cancelScheduledValues(time);
-      }
+  function mixParam(deck) {
+    return deps.audios?.[deck]?.mixParam?.() || null;
+  }
+
+  function eqAudioParam(deck, band) {
+    return deps.audios?.[deck]?.eqParam?.(band) || null;
+  }
+
+  function deckVolume(deck) {
+    const value = Number(state.decks?.[deck]?.volume);
+    return Number.isFinite(value) ? value : 1;
+  }
+
+  function deckShare(deck) {
+    const position = Number(state.crossfader);
+    const law = state.fadeLaw === "linear" ? "linear" : "equal-power";
+    const gains = mixGains(Number.isFinite(position) ? position : 0.5, law);
+    return deck === "A" ? gains.a : gains.b;
+  }
+
+  function anchorCurve(param, values, start, seconds) {
+    if (typeof param.cancelScheduledValues === "function") param.cancelScheduledValues(start);
+    if (typeof param.setValueAtTime === "function") param.setValueAtTime(values[0], start);
+    try {
+      param.setValueCurveAtTime(values, start, seconds);
+    } catch {
+      // An event already sits at `start`. The curve is the explicit start value.
+      if (typeof param.cancelScheduledValues === "function") param.cancelScheduledValues(start);
+      param.setValueCurveAtTime(values, start, seconds);
     }
+  }
+
+  function holdCrossfade(job) {
+    const time = audioNow(deps);
+    const position = Math.min(1, Math.max(0, rampValue(job, time)));
+    const curve = job.curve === "linear" ? "linear" : "equal-power";
+    const gains = mixGains(position, curve);
+    const left = mixParam("A");
+    const right = mixParam("B");
+    if (left || right) {
+      holdAudioParam(left, gains.a * deckVolume("A"), time);
+      holdAudioParam(right, gains.b * deckVolume("B"), time);
+      holdGuard(() => {
+        if (curve === "linear") state.fadeLaw = "linear";
+        actions.setCrossfader(position, true);
+      });
+      return;
+    }
+    holdGuard(() => {
+      if (curve === "linear") state.fadeLaw = "linear";
+      actions.setCrossfader(position, false);
+    });
+  }
+
+  function holdVolume(job) {
+    const time = audioNow(deps);
+    const value = Math.min(1, Math.max(0, rampValue(job, time)));
+    const param = mixParam(job.deck);
+    if (param) {
+      holdAudioParam(param, deckShare(job.deck) * value, time);
+      holdGuard(() => actions.setVolume(job.deck, value, true));
+      return;
+    }
+    holdGuard(() => actions.setVolume(job.deck, value, false));
+  }
+
+  function holdEq(job) {
+    const time = audioNow(deps);
+    const elapsed = Math.max(0, time - (Number(job.started) || 0));
+    const progress = job.seconds > 0 ? Math.min(1, elapsed / job.seconds) : 1;
+    const db = eqGainDb(job.from) + (eqGainDb(job.to) - eqGainDb(job.from)) * progress;
+    const unit = eqUnitFromDb(db);
+    const param = eqAudioParam(job.deck, job.param);
+    if (param) {
+      holdAudioParam(param, db, time);
+      holdGuard(() => actions.setEq(job.deck, job.param, unit, true));
+      return;
+    }
+    holdGuard(() => actions.setEq(job.deck, job.param, unit, false));
+  }
+
+  function holdJob(job) {
+    if (!job || job.kind === "schedule") return;
+    if (job.kind === "crossfade") holdCrossfade(job);
+    else if (job.param === "volume") holdVolume(job);
+    else holdEq(job);
   }
 
   function commitMixCurve(from, to, seconds, curve) {
     const start = audioNow(deps);
-    const left = deps.audios?.A?.mixParam?.();
-    const right = deps.audios?.B?.mixParam?.();
+    const left = mixParam("A");
+    const right = mixParam("B");
     if (start == null || !left?.setValueCurveAtTime || !right?.setValueCurveAtTime) return false;
     const steps = Math.max(2, Math.round(seconds * 40));
     const a = new Float32Array(steps);
     const b = new Float32Array(steps);
-    const volA = Number(state.decks.A.volume);
-    const volB = Number(state.decks.B.volume);
+    const volA = deckVolume("A");
+    const volB = deckVolume("B");
     for (let i = 0; i < steps; i += 1) {
       const progress = i / (steps - 1);
       const position = from + (to - from) * progress;
       const gains = mixGains(position, curve);
-      a[i] = gains.a * (Number.isFinite(volA) ? volA : 1);
-      b[i] = gains.b * (Number.isFinite(volB) ? volB : 1);
+      a[i] = gains.a * volA;
+      b[i] = gains.b * volB;
     }
-    left.cancelScheduledValues(start);
-    right.cancelScheduledValues(start);
-    left.setValueCurveAtTime(a, start, seconds);
-    right.setValueCurveAtTime(b, start, seconds);
+    anchorCurve(left, a, start, seconds);
+    anchorCurve(right, b, start, seconds);
     return true;
   }
 
   function commitVolumeCurve(deck, fromVol, toVol, seconds) {
     const start = audioNow(deps);
-    const param = deps.audios?.[deck]?.mixParam?.();
+    const param = mixParam(deck);
     if (start == null || !param?.setValueCurveAtTime) return false;
     const steps = Math.max(2, Math.round(seconds * 40));
     const values = new Float32Array(steps);
-    const position = Number(state.crossfader);
-    const gains = mixGains(Number.isFinite(position) ? position : 0.5, state.fadeLaw === "linear" ? "linear" : "equal-power");
-    const share = deck === "A" ? gains.a : gains.b;
+    const share = deckShare(deck);
     for (let i = 0; i < steps; i += 1) {
       const progress = i / (steps - 1);
       values[i] = share * (fromVol + (toVol - fromVol) * progress);
     }
-    param.cancelScheduledValues(start);
-    param.setValueCurveAtTime(values, start, seconds);
+    anchorCurve(param, values, start, seconds);
     return true;
   }
 
   function commitEqCurve(deck, band, from, to, seconds) {
     const start = audioNow(deps);
-    const param = deps.audios?.[deck]?.eqParam?.(band);
+    const param = eqAudioParam(deck, band);
     if (start == null || !param?.linearRampToValueAtTime || !param.setValueAtTime) return false;
-    param.cancelScheduledValues(start);
-    param.setValueAtTime(eqGainDb(from), start);
+    const fromDb = eqGainDb(from);
+    if (typeof param.cancelScheduledValues === "function") param.cancelScheduledValues(start);
+    param.setValueAtTime(fromDb, start);
     param.linearRampToValueAtTime(eqGainDb(to), start + seconds);
     return true;
   }
@@ -512,7 +602,6 @@ export function createRemoteHandlers(deps) {
   }
 
   function personMoved(event) {
-    stopAudioAutomation();
     if (event?.control === "crossfader") automation.cancelCrossfade();
     else if (event?.control === "volume") automation.cancelRamp(event.deck, "volume");
     else if (event?.control === "eq") automation.cancelRamp(event.deck, event.band);
@@ -640,19 +729,22 @@ export function createRemoteHandlers(deps) {
     async crossfade(args) {
       const seconds = requireSeconds(args?.seconds);
       const curve = args?.curve === "linear" ? "linear" : "equal-power";
-      const from = Number(state.crossfader);
-      const start = Number.isFinite(from) ? from : 0.5;
-      const to = args?.value == null ? otherSide(start) : requireUnit(args.value, "クロスフェーダーは 0 から 1 です");
+      const explicit = args?.value == null ? null : requireUnit(args.value, "クロスフェーダーは 0 から 1 です");
       let audio = false;
       automation.crossfade({
-        from: start,
-        to,
+        from: () => {
+          const value = Number(state.crossfader);
+          return Number.isFinite(value) ? value : 0.5;
+        },
+        to: (from) => (explicit == null ? otherSide(from) : explicit),
         seconds,
         curve,
         apply: (value) => previewCrossfader(value, curve, audio),
-        onCancel: () => stopAudioAutomation(),
+        onCancel: (job) => holdJob(job),
       });
-      audio = commitMixCurve(start, to, seconds, curve);
+      const start = Number(state.crossfader);
+      const origin = Number.isFinite(start) ? start : 0.5;
+      audio = commitMixCurve(origin, explicit == null ? otherSide(origin) : explicit, seconds, curve);
       return {};
     },
     async ramp(args) {
@@ -661,13 +753,14 @@ export function createRemoteHandlers(deps) {
       const value = requireUnit(args?.value, "値は 0 から 1 です");
       const param = args?.param === "volume" ? "volume" : EQ_BANDS[args?.param];
       if (!param) throw new RemoteError("音量か hi、mid、lo を指定してください");
-      const from = param === "volume" ? Number(state.decks[deck].volume) : Number(state.decks[deck].eq?.[param]);
-      const origin = Number.isFinite(from) ? from : param === "volume" ? 1 : 0.5;
       let audio = false;
       automation.ramp({
         deck,
         param,
-        from: origin,
+        from: () => {
+          const current = param === "volume" ? Number(state.decks[deck].volume) : Number(state.decks[deck].eq?.[param]);
+          return Number.isFinite(current) ? current : param === "volume" ? 1 : 0.5;
+        },
         to: value,
         seconds,
         apply: (next) => {
@@ -676,12 +769,14 @@ export function createRemoteHandlers(deps) {
             else actions.setEq(deck, param, next, audio);
           });
         },
-        onCancel: () => stopAudioAutomation(),
+        onCancel: (job) => holdJob(job),
       });
+      const origin = param === "volume" ? Number(state.decks[deck].volume) : Number(state.decks[deck].eq?.[param]);
+      const from = Number.isFinite(origin) ? origin : param === "volume" ? 1 : 0.5;
       audio =
         param === "volume"
-          ? commitVolumeCurve(deck, origin, value, seconds)
-          : commitEqCurve(deck, param, origin, value, seconds);
+          ? commitVolumeCurve(deck, from, value, seconds)
+          : commitEqCurve(deck, param, from, value, seconds);
       return {};
     },
     async transition(args) {
@@ -703,8 +798,10 @@ export function createRemoteHandlers(deps) {
       const group = `transition-${++transitionSeq}`;
       const fromLow = Number(state.decks[outgoing]?.eq?.low);
       const restoreLow = Number.isFinite(fromLow) ? fromLow : 0.5;
+      const transition = { deck: incoming, fromDeck: outgoing, killLow, restore: killLow };
       const restoreEq = () => {
-        if (!killLow) return;
+        if (!transition.restore) return;
+        transition.restore = false;
         holdGuard(() => actions.setEq(outgoing, "low", restoreLow));
       };
       if (killLow) {
@@ -719,20 +816,22 @@ export function createRemoteHandlers(deps) {
           apply: (next) => {
             holdGuard(() => actions.setEq(outgoing, "low", next, eqAudio));
           },
+          onCancel: (job) => holdJob(job),
         });
         eqAudio = commitEqCurve(outgoing, "low", restoreLow, 0, seconds);
       }
-      const from = Number(state.crossfader);
-      const startPos = Number.isFinite(from) ? from : 0.5;
       const endPos = incoming === "A" ? 0 : 1;
       let mixAudio = false;
       automation.crossfade({
-        from: startPos,
+        from: () => {
+          const value = Number(state.crossfader);
+          return Number.isFinite(value) ? value : 0.5;
+        },
         to: endPos,
         seconds,
         curve,
         group,
-        transition: { deck: incoming, fromDeck: outgoing, killLow },
+        transition,
         apply: (value) => previewCrossfader(value, curve, mixAudio),
         onDone: () => {
           restoreEq();
@@ -740,12 +839,13 @@ export function createRemoteHandlers(deps) {
           if (state.decks[outgoing].status !== "ready" && state.decks[outgoing].status !== "error") return;
           actions.pause(outgoing);
         },
-        onCancel: () => {
-          stopAudioAutomation();
+        onCancel: (job) => {
+          holdJob(job);
           restoreEq();
         },
       });
-      mixAudio = commitMixCurve(startPos, endPos, seconds, curve);
+      const startPos = Number(state.crossfader);
+      mixAudio = commitMixCurve(Number.isFinite(startPos) ? startPos : 0.5, endPos, seconds, curve);
       return {};
     },
     async start_at(args) {
@@ -815,7 +915,6 @@ export function createRemoteHandlers(deps) {
       return {};
     },
     async cancel(args) {
-      stopAudioAutomation();
       if (typeof args?.id === "string" && args.id) {
         if (!automation.cancelJob(args.id)) throw new RemoteError("その操作はありません");
         return {};

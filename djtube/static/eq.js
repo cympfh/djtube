@@ -23,6 +23,14 @@ export function eqGainDb(unit) {
   return ((0.5 - x) / 0.5) * EQ_CUT_DB;
 }
 
+/** Inverse of eqGainDb. A linear dB ramp maps back onto the 0–1 slider. */
+export function eqUnitFromDb(db) {
+  const value = Number(db);
+  if (!Number.isFinite(value) || value === 0) return 0.5;
+  if (value > 0) return clampEqUnit(0.5 + (value / EQ_BOOST_DB) * 0.5);
+  return clampEqUnit(0.5 - (value / EQ_CUT_DB) * 0.5);
+}
+
 /** MIDI 64 is 0 dB, 0 is full cut, and 127 is full boost. */
 export function eqUnitFromMidi(value) {
   const numeric = Number(value);

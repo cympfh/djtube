@@ -428,6 +428,8 @@ uv run python -m djtube.remote stream stop
 
 時計は `AudioContext.currentTime` である。フェードの音量は `GainNode` の `setValueCurveAtTime`、EQ は `linearRampToValueAtTime` で音声スレッドに置く。画面のスライダーは 20ms の `setInterval` で追う。`requestAnimationFrame` は使わない。タブが隠れて描画が止まっても、音のカーブと予約は進む。コンテキストが止まっているあいだ、予約したカーブは進まない。コンテキストがまだ無いときは値をその場で書き、`audio_running` は false になる。
 
+フェードを取り消したとき、遠隔を切ったとき、期限が切れたとき、上限の 4429 のときは、そのカーブを今の値で止める。`cancelAndHoldAtTime` があるときはそれを使い、無いときは今の値を計算して `cancelScheduledValues` のあとに `setValueAtTime` で書く。`cancelScheduledValues` だけではフェードの前の値へ戻る。画面のスライダーも止めた値に合わせる。次のフェードやランプは、その止めた値から始める。一つの操作を動かすときは、その操作のパラメータだけを消し、別のバンドや別のデッキのカーブは残す。
+
 秒数は 0 より大きく 600 以下。`start_at` の残り時間のしきい値だけ 0 を含む。
 
 `crossfade` は `seconds` と、省略できる `value`（または `position`）と `curve`。`value` を省くと、今の位置が 0.5 より小さいときは 1（B 側）、それ以外は 0（A 側）へ向かう。中央は A 側へ向かう。`curve` の既定は `equal-power`。位置を直線で動かし、ゲインは画面と同じ cos / sin である。`linear` は同じ位置の進みで、ゲインを A = 1 - 位置、B = 位置にする。0 から 1 の半分は両方 0.5 である。終わりのゲインはその曲線の終わりの値で、等パワーへ跳ねない。

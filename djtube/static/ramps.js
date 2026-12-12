@@ -39,6 +39,15 @@ export function crossfadePosition(from, to, elapsed, seconds) {
   return faderLinear(from, to, rampProgress(elapsed, seconds));
 }
 
+/** Position or unit at `time`, clamped to the job. */
+export function rampValue(job, time) {
+  const started = typeof job?.started === "number" && Number.isFinite(job.started) ? job.started : 0;
+  const elapsed = Math.max(0, (Number(time) || 0) - started);
+  const seconds = Number(job?.seconds) || 0;
+  if (job?.kind === "crossfade") return crossfadePosition(job.from, job.to, elapsed, seconds);
+  return unitRamp(job?.from, job?.to, elapsed, seconds);
+}
+
 export function unitRamp(from, to, elapsed, seconds) {
   const progress = rampProgress(elapsed, seconds);
   const start = Number(from);
@@ -223,15 +232,20 @@ export function createAutomation({ clock, schedule } = {}) {
     if (!jobs.has(job.id)) return;
     jobs.delete(job.id);
     try {
-      if (done) job.onDone?.();
-      else job.onCancel?.();
+      if (done) job.onDone?.(job);
+      else job.onCancel?.(job);
     } catch {
       /* ending a job must not leave it in the map */
     }
   }
 
   function cancelIds(ids, done = false) {
-    for (const id of ids) {
+    const ordered = [...new Set(ids)];
+    ordered.sort((left, right) => {
+      const rank = (id) => (jobs.get(id)?.kind === "crossfade" ? 1 : 0);
+      return rank(left) - rank(right);
+    });
+    for (const id of ordered) {
       const job = jobs.get(id);
       if (job) dropJob(job, done);
     }
@@ -239,12 +253,14 @@ export function createAutomation({ clock, schedule } = {}) {
 
   function crossfade(spec) {
     cancelCrossfade();
+    const from = typeof spec.from === "function" ? spec.from() : spec.from;
+    const to = typeof spec.to === "function" ? spec.to(from) : spec.to;
     return add({
       id: spec.id || nextId(),
       kind: "crossfade",
       group: spec.group || null,
-      from: spec.from,
-      to: spec.to,
+      from,
+      to,
       seconds: spec.seconds,
       curve: spec.curve === "linear" ? "linear" : "equal-power",
       apply: spec.apply,
@@ -256,13 +272,14 @@ export function createAutomation({ clock, schedule } = {}) {
 
   function ramp(spec) {
     cancelRamp(spec.deck, spec.param);
+    const from = typeof spec.from === "function" ? spec.from() : spec.from;
     return add({
       id: spec.id || nextId(),
       kind: "ramp",
       group: spec.group || null,
       deck: spec.deck,
       param: spec.param,
-      from: spec.from,
+      from,
       to: spec.to,
       seconds: spec.seconds,
       apply: spec.apply,
