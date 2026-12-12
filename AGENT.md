@@ -90,7 +90,7 @@ docker compose up --build
 
 公開手順の `docker run --rm -p 127.0.0.1:8098:8098 -e YOUTUBE_API_KEY djtube` はボリュームを付けません。`--rm` でコンテナを消すと、コンテナの中に書いたファイルも消えます。この起動のしかたには、コンテナを作り直したあとも残る場所はありません。
 
-`compose.yaml` は名前付きボリューム `djtube-data` を `/app/data` に付け、`DJTUBE_PLAYLISTS=/app/data/playlists.json` を渡します。`docker compose` でコンテナを作り直しても、このボリュームのプレイリストは残ります。
+`compose.yaml` は名前付きボリューム `djtube-data` を `/app/data` に付け、`DJTUBE_PLAYLISTS=/app/data/playlists.json` を渡します。`docker compose` でコンテナを作り直しても、このボリュームのプレイリストは残ります。音声ファイルはここへ置かない。
 
 `docker run` で残したいときは、同じボリュームを付けます。
 
@@ -194,7 +194,13 @@ Web MIDI は安全なページで、「MIDI を開く」を押したときだけ
 
 ## 音源のログ
 
-再生できないときは、サーバの標準エラーに出る `djtube.audio` を見る。取れたときは `client=` と `format=` を INFO で出す。URL、署名、Cookie、トークンは出さない。上流が 403 のときは、そのキャッシュを捨てて、次の取得で取り直す。
+再生できないときは、サーバの標準エラーに出る `djtube.audio` を見る。取れたときは `client=` と `format=` を INFO で出す。ファイルがあるときは `path=file hit`、無いときは `path=file miss`。URL、署名、Cookie、トークンは出さない。上流が 403 のときは、解決した URL のキャッシュを捨てて、次の取得で取り直す。完成した音声ファイルは捨てない。
+
+一度取り終えた音声は、環境変数 `DJTUBE_AUDIO_CACHE_DIR` の `{動画ID}.{拡張子}` に残す。既定は `/audio-cache`。compose は名前付きボリューム `djtube-audio` をこのパスに付ける。`djtube-data` とは別である。プレイリストのバックアップに音声を混ぜない。無いときは yt-dlp で選んだ音声を一時ファイルへ書き、書き終えてからその名前に置き換える。失敗した書きかけは、完成したファイルとして残さない。あるときはそのファイルを返し、YouTube には行かない。Range は 206 と `Content-Range` と `Accept-Ranges`。消す処理は無い。
+
+```bash
+docker run --rm -p 127.0.0.1:8098:8098 -e YOUTUBE_API_KEY -e DJTUBE_AUDIO_CACHE_DIR=/audio-cache -v djtube-audio:/audio-cache djtube
+```
 
 ## 配信
 

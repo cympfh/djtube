@@ -325,6 +325,7 @@ def test_readme_and_docker_contract():
     assert "DJTUBE_PLAYLISTS" not in readme
     assert "DJTUBE_COOKIES" not in readme
     assert "DJTUBE_THUMB_DIR" not in readme
+    assert "DJTUBE_AUDIO_CACHE_DIR" not in readme
     assert "DJTUBE_LIVE_SECRET" not in readme
     assert "live-secret" not in readme
     assert "data/playlists.json" not in readme
@@ -335,6 +336,8 @@ def test_readme_and_docker_contract():
     assert "DJTUBE_PLAYLISTS" in agent
     assert "DJTUBE_COOKIES" in agent
     assert "DJTUBE_THUMB_DIR" in agent
+    assert "DJTUBE_AUDIO_CACHE_DIR" in agent
+    assert "djtube-audio:/audio-cache" in agent
     assert "cookiefile" in agent
     assert "djtube-data" in agent
     assert "djtube.audio" in agent
@@ -365,6 +368,10 @@ def test_readme_and_docker_contract():
     assert "既存の location すべてに X-Real-IP を付ける" in agent
     assert "YOUTUBE_API_KEY" in compose
     assert "djtube-data:/app/data" in compose
+    assert "djtube-audio:/audio-cache" in compose
+    assert "DJTUBE_AUDIO_CACHE_DIR: /audio-cache" in compose
+    assert "DJTUBE_AUDIO_CACHE_DIR=/audio-cache" in dockerfile
+    assert "/audio-cache" in dockerfile
     assert "DJTUBE_COOKIES=/app/data/cookies.txt" in dockerfile
     assert "DJTUBE_COOKIES: /app/data/cookies.txt" in compose
     assert "DJTUBE_LIVE_SECRET" not in dockerfile

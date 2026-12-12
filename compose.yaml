@@ -7,8 +7,10 @@ services:
       YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
       DJTUBE_PLAYLISTS: /app/data/playlists.json
       DJTUBE_COOKIES: /app/data/cookies.txt
+      DJTUBE_AUDIO_CACHE_DIR: /audio-cache
     volumes:
       - djtube-data:/app/data
+      - djtube-audio:/audio-cache
     healthcheck:
       test:
         [
@@ -24,3 +26,4 @@ services:
 
 volumes:
   djtube-data:
+  djtube-audio:
