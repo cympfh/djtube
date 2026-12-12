@@ -216,13 +216,10 @@ def failure_needs_cookies(exc: BaseException) -> bool:
 
 
 _LOG_HANDLER = "djtube-audio"
-# Logged-in extraction otherwise uses tv_downgraded, whose player response is
-# UNPLAYABLE ("The page needs to be reloaded."). web_embedded can return
-# progressive https audio without a PO token; web_safari is the other
-# cookie-capable client that still answers. Both stay off unless a cookie
-# file was uploaded. Deno is not on PATH, so a fetch with no cookie file
-# keeps the existing jsless clients.
-_COOKIE_PLAYER_CLIENTS = ("web_embedded", "web_safari")
+# Do not pin player_client. With a cookie file, yt-dlp's own default clients
+# return audio-only URLs; web_embedded and web_safari only return storyboards,
+# HLS, and combined format 18. Deno is not on PATH, so a fetch with no cookie
+# file keeps the existing jsless clients.
 _DENO = Path("/opt/djtube/deno")
 
 
@@ -268,7 +265,6 @@ def _ytdlp_options(cookiefile: str | None) -> dict:
     if not cookiefile:
         return options
     options["cookiefile"] = cookiefile
-    options["extractor_args"] = {"youtube": {"player_client": list(_COOKIE_PLAYER_CLIENTS)}}
     deno = _deno_path()
     if deno:
         options["js_runtimes"] = {"deno": {"path": deno}}

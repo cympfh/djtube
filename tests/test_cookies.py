@@ -194,8 +194,7 @@ def test_upload_persists_and_ytdlp_uses_it(tmp_path, monkeypatch, caplog, capsys
     clear_audio_cache()
     resolve_audio(VIDEO_ID)
     assert seen["cookiefile"]
-    assert seen["player_client"] == ["web_embedded", "web_safari"]
-    assert "tv_downgraded" not in seen["player_client"]
+    assert seen["player_client"] is None
     assert SECRET not in str(seen["player_client"])
     assert SECRET in seen["passed"]
     assert f"SID={SECRET}" in seen["header"]
@@ -215,7 +214,7 @@ def test_upload_persists_and_ytdlp_uses_it(tmp_path, monkeypatch, caplog, capsys
     assert REPLACEMENT in store.path.read_text(encoding="utf-8")
     seen.clear()
     resolve_audio(VIDEO_ID)
-    assert seen["player_client"] == ["web_embedded", "web_safari"]
+    assert seen["player_client"] is None
     assert f"SID={REPLACEMENT}" in seen["header"]
     assert SECRET not in (seen.get("header") or "")
     assert SECRET not in (seen.get("passed") or "")
@@ -229,7 +228,7 @@ def test_upload_persists_and_ytdlp_uses_it(tmp_path, monkeypatch, caplog, capsys
     assert client.get("/api/cookies").json() == {"present": True}
 
 
-def test_player_clients_follow_the_cookie_file_and_skip_tv_downgraded(tmp_path, monkeypatch):
+def test_cookie_file_passes_deno_without_pinning_player_clients(tmp_path, monkeypatch):
     deno = tmp_path / "deno"
     deno.write_bytes(b"")
     monkeypatch.setattr("djtube.audio._DENO", deno)
@@ -259,16 +258,15 @@ def test_player_clients_follow_the_cookie_file_and_skip_tv_downgraded(tmp_path, 
     seen.clear()
     resolve_audio(VIDEO_ID)
     options = seen["options"]
-    assert options["extractor_args"]["youtube"]["player_client"] == ["web_embedded", "web_safari"]
-    assert "tv_downgraded" not in options["extractor_args"]["youtube"]["player_client"]
+    assert options["cookiefile"]
+    assert "extractor_args" not in options
     assert options["js_runtimes"] == {"deno": {"path": str(deno)}}
-    assert marker not in str(options["extractor_args"])
     assert marker not in str(options["js_runtimes"])
-    assert "also-not" not in str(options["extractor_args"])
+    assert "also-not" not in str(options)
 
 
-def test_this_ytdlp_drops_tv_downgraded_only_for_the_cookie_options(tmp_path):
-    """Logged-in yt-dlp defaults to tv_downgraded. Cookie options replace that list."""
+def test_cookie_options_leave_player_clients_to_ytdlp(tmp_path):
+    """Logged-in yt-dlp defaults to tv_downgraded and web. Cookie options do not replace that list."""
     cookie = tmp_path / "cookies.txt"
     cookie.write_bytes(netscape(("LOGIN_INFO", "not-a-session"), ("SAPISID", "also-not")))
     watched = "https://www.youtube.com/watch?v=abcdefghijk"
@@ -297,8 +295,9 @@ def test_this_ytdlp_drops_tv_downgraded_only_for_the_cookie_options(tmp_path):
 
     logged_in = _ytdlp_options(str(cookie))
     assert logged_in["cookiefile"] == str(cookie)
-    assert clients_for(logged_in, authenticated=True) == ["web_embedded", "web_safari"]
-    assert "not-a-session" not in str(logged_in["extractor_args"])
+    assert "extractor_args" not in logged_in
+    assert clients_for(logged_in, authenticated=True) == ["tv_downgraded", "web"]
+    assert "not-a-session" not in str(logged_in)
 
 
 def post_paste(client: TestClient, text: str, path: str = "/api/cookies"):
@@ -357,8 +356,7 @@ def test_paste_persists_and_ytdlp_uses_it(tmp_path, monkeypatch, caplog, capsys)
     clear_audio_cache()
     resolve_audio(VIDEO_ID)
     assert seen["cookiefile"]
-    assert seen["player_client"] == ["web_embedded", "web_safari"]
-    assert "tv_downgraded" not in seen["player_client"]
+    assert seen["player_client"] is None
     assert SECRET not in str(seen["player_client"])
     assert SECRET in seen["passed"]
     assert special in seen["passed"]
@@ -380,7 +378,7 @@ def test_paste_persists_and_ytdlp_uses_it(tmp_path, monkeypatch, caplog, capsys)
     assert REPLACEMENT in store.path.read_text(encoding="utf-8")
     seen.clear()
     resolve_audio(VIDEO_ID)
-    assert seen["player_client"] == ["web_embedded", "web_safari"]
+    assert seen["player_client"] is None
     assert f"SID={REPLACEMENT}" in seen["header"]
     assert SECRET not in (seen.get("header") or "")
     assert SECRET not in (seen.get("passed") or "")
