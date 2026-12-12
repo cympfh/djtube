@@ -103,11 +103,13 @@ function scheduleRender() {
   });
 }
 
+const controlGuard = { hold: false, notify: null };
 const actions = createActions({
   state,
   audios,
   prefix,
   scheduleRender,
+  controlGuard,
   queryValue: () => searchInput.value,
   isSearchFocused: () => document.activeElement === searchInput,
   focusSearchElement: () => {
@@ -1220,6 +1222,7 @@ bindRemote({
   actions,
   live: liveControl,
   bus: mix,
+  controlGuard,
   primeAudio: () => openAudioBus(mix),
   resolveTrack: async (videoId) => {
     const data = await fetchSearch(videoId, false);

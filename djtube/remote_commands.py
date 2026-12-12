@@ -247,6 +247,20 @@ def _watch(payload: dict[str, Any], deck: str) -> str:
     return str(watch)
 
 
+def _normalize_cancel(payload: dict[str, Any]) -> dict[str, Any]:
+    has_id = "id" in payload and payload.get("id") not in (None, "")
+    has_deck = "deck" in payload and payload.get("deck") not in (None, "")
+    if has_id and has_deck:
+        raise RemoteCommandError("取り消しは全体か、番号か、デッキのどれかです")
+    if has_id:
+        if not isinstance(payload.get("id"), str):
+            raise RemoteCommandError("操作の番号が違います")
+        return {"id": payload["id"]}
+    if has_deck:
+        return {"deck": _deck(payload)}
+    return {}
+
+
 def _normalize_start_at(payload: dict[str, Any]) -> dict[str, Any]:
     deck = _deck(payload)
     bar = payload.get("when") == "bar" or payload.get("bar") is True
@@ -358,6 +372,7 @@ COMMANDS: dict[str, CommandSpec] = {
     "ramp": _spec("ramp", _normalize_ramp),
     "transition": _spec("transition", _normalize_transition),
     "start_at": _spec("start_at", _normalize_start_at),
+    "cancel": _spec("cancel", _normalize_cancel),
 }
 BUILTIN_COMMANDS = frozenset(COMMANDS)
 

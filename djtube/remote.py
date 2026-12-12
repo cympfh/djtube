@@ -138,13 +138,16 @@ def build_parser() -> argparse.ArgumentParser:
     start_at.add_argument("--remaining", type=float, default=None)
     start_at.add_argument("--bar", action="store_true")
 
-    for name in ("wait", "watch"):
-        waiting = commands.add_parser(name, help="Block until a deck is near its end, or a transition ends.")
-        waiting.add_argument("--deck", choices=("A", "B"))
-        waiting.add_argument("--remaining", type=float, default=None)
-        waiting.add_argument("--transition", action="store_true")
-        waiting.add_argument("--timeout", type=float, default=3600)
-        waiting.add_argument("--interval", type=float, default=0.25)
+    waiting = commands.add_parser("wait", help="Block until a deck's audible time left is short, or a transition ends.")
+    waiting.add_argument("--deck", choices=("A", "B"))
+    waiting.add_argument("--remaining", type=float, default=None)
+    waiting.add_argument("--transition", action="store_true")
+    waiting.add_argument("--timeout", type=float, default=3600)
+    waiting.add_argument("--interval", type=float, default=0.25)
+
+    cancel = commands.add_parser("cancel", help="Stop fades and scheduled starts.")
+    cancel.add_argument("--id", default="")
+    cancel.add_argument("--deck", choices=("A", "B"))
     return parser
 
 
@@ -189,6 +192,15 @@ def command_body(args: argparse.Namespace) -> dict[str, Any]:
         }
     if command == "start-at":
         return _start_at_body(args)
+    if command == "cancel":
+        body = {"op": "cancel"}
+        if args.id and args.deck:
+            raise RemoteClientError("取り消しは全体か、番号か、デッキのどれかです")
+        if args.id:
+            body["id"] = args.id
+        elif args.deck:
+            body["deck"] = args.deck
+        return body
     if command == "load":
         return _load_body(args)
     raise RemoteClientError("その操作はありません")
@@ -249,6 +261,23 @@ def endpoint(base: str, command: str) -> str:
     return root + path
 
 
+_TRANSIENT_HTTP = {502, 503, 504}
+_WAIT_RETRIES = 4
+
+
+def _audible_left(deck: dict[str, Any]) -> float | None:
+    heard = deck.get("audible_remaining")
+    if isinstance(heard, bool) or not isinstance(heard, (int, float)):
+        remaining = deck.get("remaining")
+        rate = deck.get("rate", 1)
+        if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+            return None
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate <= 0:
+            rate = 1
+        return float(remaining) / float(rate)
+    return float(heard)
+
+
 def _wait_met(args: argparse.Namespace, body: object) -> bool:
     if not isinstance(body, dict) or body.get("ok") is not True:
         return False
@@ -256,12 +285,18 @@ def _wait_met(args: argparse.Namespace, body: object) -> bool:
     if not isinstance(state, dict):
         return False
     if args.transition:
+        if state.get("audio_running") is False and state.get("transition") is not None:
+            raise RemoteClientError("音声が止まっているので移行は進みません")
         return state.get("transition") is None
     decks = state.get("decks")
     deck = decks.get(args.deck) if isinstance(decks, dict) else None
-    remaining = deck.get("remaining") if isinstance(deck, dict) else None
-    if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
-        return False
+    if not isinstance(deck, dict):
+        raise RemoteClientError(f"デッキ {args.deck} に曲が載っていません")
+    if deck.get("track") is None or deck.get("status") == "empty":
+        raise RemoteClientError(f"デッキ {args.deck} に曲が載っていません")
+    remaining = _audible_left(deck)
+    if remaining is None:
+        raise RemoteClientError(f"デッキ {args.deck} に曲が載っていません")
     return remaining <= args.remaining
 
 
@@ -292,8 +327,23 @@ def perform_wait(
     headers = {"authorization": f"Bearer {token.strip()}", "accept": "application/json"}
     url = endpoint(base, "state")
     last: httpx.Response | None = None
+    failures = 0
     while True:
-        last = client.get(url, headers=headers)
+        try:
+            last = client.get(url, headers=headers)
+        except httpx.HTTPError:
+            failures += 1
+            if failures > _WAIT_RETRIES:
+                raise RemoteClientError("サーバに接続できませんでした") from None
+            sleep(interval * (2 ** (failures - 1)) if interval else 0.05 * (2 ** (failures - 1)))
+            continue
+        if last.status_code in _TRANSIENT_HTTP:
+            failures += 1
+            if failures > _WAIT_RETRIES:
+                break
+            sleep(interval * (2 ** (failures - 1)) if interval else 0.05 * (2 ** (failures - 1)))
+            continue
+        failures = 0
         try:
             body = last.json()
         except Exception:
@@ -305,6 +355,9 @@ def perform_wait(
         if clock() >= deadline:
             raise RemoteClientError("待ち時間が過ぎました")
         sleep(interval)
+    if last is None:
+        raise RemoteClientError("サーバに接続できませんでした")
+    return last
 
 
 def perform(client: httpx.Client, base: str, token: str, args: argparse.Namespace) -> httpx.Response:
@@ -358,7 +411,7 @@ def main(
     try:
         factory = client_factory or (lambda: httpx.Client(timeout=30.0, follow_redirects=False))
         with factory() as client:
-            if args.command in {"wait", "watch"}:
+            if args.command == "wait":
                 response = perform_wait(client, args.base, args.token, args, sleeper=sleeper, monotonic=monotonic)
             else:
                 response = perform(client, args.base, args.token, args)

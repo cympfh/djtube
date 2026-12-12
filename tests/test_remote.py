@@ -47,6 +47,7 @@ def test_builtin_commands_cover_the_basic_operations():
         "ramp",
         "transition",
         "start_at",
+        "cancel",
     }
 
 
@@ -503,6 +504,10 @@ def test_cli_command_bodies_from_the_parser():
     assert command_body(move)["sync"] is False
     later = parser.parse_args(["start-at", "B", "--watch", "A", "--remaining", "30"])
     assert command_body(later) == {"op": "start_at", "deck": "B", "watch": "A", "when": "remaining", "seconds": 30.0}
+    assert command_body(parser.parse_args(["cancel"])) == {"op": "cancel"}
+    assert command_body(parser.parse_args(["cancel", "--deck", "B"])) == {"op": "cancel", "deck": "B"}
+    with pytest.raises(RemoteClientError):
+        command_body(parser.parse_args(["cancel", "--id", "1", "--deck", "A"]))
 
 
 def test_a_fallback_note_is_returned_with_the_ack():
@@ -551,7 +556,16 @@ def test_cli_wait_polls_until_the_deck_is_close_or_the_transition_ends(capsys):
                 "ok": True,
                 "op": "state",
                 "state": {
-                    "decks": {"A": {"remaining": remaining}, "B": {"remaining": 90}},
+                    "audio_running": True,
+                    "decks": {
+                        "A": {
+                            "remaining": remaining,
+                            "rate": 1,
+                            "status": "ready",
+                            "track": {"id": VIDEO, "title": "t"},
+                        },
+                        "B": {"remaining": 90, "rate": 1, "status": "ready", "track": {"id": VIDEO, "title": "t"}},
+                    },
                     "transition": transition,
                 },
             },
@@ -571,9 +585,82 @@ def test_cli_wait_polls_until_the_deck_is_close_or_the_transition_ends(capsys):
     assert "secret-token" not in capsys.readouterr().out
     polls["n"] = 0
     code = main(
-        [*args, "watch", "--transition", "--timeout", "0", "--interval", "0"],
+        [*args, "wait", "--transition", "--timeout", "0", "--interval", "0"],
         client_factory=factory,
         sleeper=lambda _seconds: None,
     )
     assert code == 1
     assert "待ち時間が過ぎました" in capsys.readouterr().err
+
+
+def test_cli_wait_retries_then_reports_an_empty_deck_or_a_stopped_context(capsys):
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(503, json={"ok": False, "error": "temporary"})
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "op": "state",
+                "state": {
+                    "audio_running": True,
+                    "decks": {
+                        "A": {
+                            "remaining": 10,
+                            "audible_remaining": 5,
+                            "rate": 2,
+                            "status": "ready",
+                            "track": {"id": VIDEO, "title": "t"},
+                        }
+                    },
+                    "transition": None,
+                },
+            },
+        )
+
+    def factory():
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    args = ["--base", "http://127.0.0.1:8098/djtube", "--token", "secret-token"]
+    code = main(
+        [*args, "wait", "--deck", "A", "--remaining", "5", "--interval", "0"],
+        client_factory=factory,
+        sleeper=lambda _seconds: None,
+    )
+    assert code == 0
+    assert calls["n"] == 3
+
+    def empty(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "op": "state",
+                "state": {"decks": {"A": {"track": None, "status": "empty", "remaining": None}}},
+            },
+        )
+
+    code = main(
+        [*args, "wait", "--deck", "A", "--remaining", "10", "--interval", "0"],
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(empty)),
+        sleeper=lambda _seconds: None,
+    )
+    assert code == 1
+    assert "デッキ A に曲が載っていません" in capsys.readouterr().err
+
+    def stopped(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"ok": True, "op": "state", "state": {"audio_running": False, "transition": {"deck": "B"}}},
+        )
+
+    code = main(
+        [*args, "wait", "--transition", "--interval", "0"],
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(stopped)),
+        sleeper=lambda _seconds: None,
+    )
+    assert code == 1
+    assert "音声が止まっている" in capsys.readouterr().err

@@ -22,10 +22,7 @@ export function rampProgress(elapsed, seconds) {
   return Math.min(1, elapsed / seconds);
 }
 
-/**
- * Fader position moves in a straight line.
- * The mixer turns that position into equal-power gains, so this is the equal-power curve.
- */
+/** Fader position moves in a straight line. The gain law is applied separately. */
 export function faderLinear(from, to, progress) {
   const t = clamp(progress, 0, 1);
   const start = clamp01(from);
@@ -34,23 +31,12 @@ export function faderLinear(from, to, progress) {
 }
 
 /**
- * Deck B's amplitude (sin of the fader angle) moves in a straight line.
- * A full fade from A to B is halfway in amplitude near position 0.333.
- * The endpoints stay on `from` and `to`.
+ * Mix position moves in a straight line for both curves.
+ * `equal-power` then uses the mixer's cos/sin law.
+ * `linear` uses gains A = 1 - position and B = position, so a full fade is A=1-t, B=t.
  */
-export function amplitudeLinear(from, to, progress) {
-  const t = clamp(progress, 0, 1);
-  const start = clamp01(from);
-  const end = clamp01(to);
-  const angle = Math.PI / 2;
-  const share = Math.sin(start * angle) + (Math.sin(end * angle) - Math.sin(start * angle)) * t;
-  return (2 / Math.PI) * Math.asin(clamp(share, 0, 1));
-}
-
-export function crossfadePosition(from, to, elapsed, seconds, curve) {
-  const progress = rampProgress(elapsed, seconds);
-  if (curve === "linear") return amplitudeLinear(from, to, progress);
-  return faderLinear(from, to, progress);
+export function crossfadePosition(from, to, elapsed, seconds) {
+  return faderLinear(from, to, rampProgress(elapsed, seconds));
 }
 
 export function unitRamp(from, to, elapsed, seconds) {
@@ -96,18 +82,49 @@ export function secondsUntilNextBar(deck) {
   return heard;
 }
 
+/** File time of the next bar line, strictly ahead of the playhead. */
+export function nextBarFileTime(deck) {
+  const beat = usableBeat(deck);
+  if (!beat) return null;
+  const filePeriod = 60 / beat.bpm;
+  const grid = (beat.position - beat.beatOffset) / filePeriod;
+  if (!Number.isFinite(grid)) return null;
+  const nextBar = Math.floor(grid / BAR_BEATS) * BAR_BEATS + BAR_BEATS;
+  return beat.beatOffset + nextBar * filePeriod;
+}
+
+/**
+ * Due once the playhead has reached the bar that was chosen when the wait started.
+ * A late sample that is already past that bar still fires. It does not wait for the bar after.
+ */
+export function barCrossing(position, targetFile, rate) {
+  if (!finiteNumber(position) || !finiteNumber(targetFile)) {
+    return { known: false, due: false, remaining: null, reason: "拍が分からなくなりました" };
+  }
+  const speed = finiteNumber(rate) && rate > 0 ? rate : 1;
+  if (position >= targetFile - 1e-4) return { known: true, due: true, remaining: 0 };
+  return { known: true, due: false, remaining: Math.max(0, (targetFile - position) / speed) };
+}
+
 export function barIsDue(deck) {
   const wait = secondsUntilNextBar(deck);
-  if (wait == null) return { known: false, due: false, remaining: null };
+  if (wait == null) return { known: false, due: false, remaining: null, reason: "拍が分からなくなりました" };
   return { known: true, due: wait <= BAR_FIRE_SECONDS, remaining: wait };
 }
 
-export function remainingTrigger(trackRemaining, threshold) {
-  if (typeof trackRemaining !== "number" || !Number.isFinite(trackRemaining)) {
-    return { known: false, due: false, remaining: null };
+/** `audible` is heard seconds left (track seconds divided by tempo). */
+export function audibleRemaining(trackSeconds, rate) {
+  if (!finiteNumber(trackSeconds)) return null;
+  const speed = finiteNumber(rate) && rate > 0 ? rate : 1;
+  return Math.max(0, trackSeconds) / speed;
+}
+
+export function remainingTrigger(audible, threshold) {
+  if (typeof audible !== "number" || !Number.isFinite(audible)) {
+    return { known: false, due: false, remaining: null, reason: "長さが分からなくなりました" };
   }
-  const until = trackRemaining - threshold;
-  return { known: true, due: trackRemaining <= threshold, remaining: Math.max(0, until) };
+  const until = audible - threshold;
+  return { known: true, due: audible <= threshold, remaining: Math.max(0, until) };
 }
 
 function round3(value) {
@@ -129,8 +146,12 @@ export function createAutomation({ clock, schedule } = {}) {
     return typeof value === "number" && Number.isFinite(value) ? value : 0;
   }
 
+  function activeJobs() {
+    return [...jobs.values()].filter((job) => !job.cancelled);
+  }
+
   function hasWork() {
-    return jobs.size > 0;
+    return activeJobs().length > 0;
   }
 
   function kick() {
@@ -155,12 +176,7 @@ export function createAutomation({ clock, schedule } = {}) {
   }
 
   function finish(job) {
-    jobs.delete(job.id);
-    try {
-      job.onDone?.();
-    } catch {
-      /* a failed ending does not keep the job */
-    }
+    dropJob(job, true);
   }
 
   function pump() {
@@ -174,8 +190,11 @@ export function createAutomation({ clock, schedule } = {}) {
         } catch {
           view = null;
         }
+        if (job.cancelled) continue;
         if (!view || view.known === false) {
-          jobs.delete(job.id);
+          job.cancelled = true;
+          job.reason = view?.reason || "拍が分からなくなりました";
+          job.remaining = null;
           continue;
         }
         job.remaining = view.remaining;
@@ -200,8 +219,22 @@ export function createAutomation({ clock, schedule } = {}) {
     return String(seq);
   }
 
-  function cancelIds(ids) {
-    for (const id of ids) jobs.delete(id);
+  function dropJob(job, done) {
+    if (!jobs.has(job.id)) return;
+    jobs.delete(job.id);
+    try {
+      if (done) job.onDone?.();
+      else job.onCancel?.();
+    } catch {
+      /* ending a job must not leave it in the map */
+    }
+  }
+
+  function cancelIds(ids, done = false) {
+    for (const id of ids) {
+      const job = jobs.get(id);
+      if (job) dropJob(job, done);
+    }
   }
 
   function crossfade(spec) {
@@ -216,6 +249,7 @@ export function createAutomation({ clock, schedule } = {}) {
       curve: spec.curve === "linear" ? "linear" : "equal-power",
       apply: spec.apply,
       onDone: spec.onDone,
+      onCancel: spec.onCancel,
       transition: spec.transition || null,
     });
   }
@@ -233,6 +267,7 @@ export function createAutomation({ clock, schedule } = {}) {
       seconds: spec.seconds,
       apply: spec.apply,
       onDone: spec.onDone,
+      onCancel: spec.onCancel,
     });
   }
 
@@ -246,22 +281,51 @@ export function createAutomation({ clock, schedule } = {}) {
       threshold: spec.threshold,
       read: spec.read,
       onDone: spec.onDone,
+      onCancel: spec.onCancel,
       remaining: null,
     });
   }
 
-  function cancelCrossfade() {
+  function groupedIds(match) {
     const groups = new Set();
     const drop = [];
     for (const job of jobs.values()) {
-      if (job.kind !== "crossfade") continue;
+      if (job.cancelled || !match(job)) continue;
       drop.push(job.id);
       if (job.group) groups.add(job.group);
     }
     for (const job of jobs.values()) {
       if (job.group && groups.has(job.group)) drop.push(job.id);
     }
-    cancelIds(drop);
+    return drop;
+  }
+
+  function cancelCrossfade() {
+    cancelIds(groupedIds((job) => job.kind === "crossfade"));
+  }
+
+  function cancelAll() {
+    cancelIds([...jobs.keys()]);
+  }
+
+  function cancelJob(id) {
+    const job = jobs.get(id);
+    if (!job) return false;
+    if (job.group) cancelIds(groupedIds((item) => item.group === job.group || item.id === id));
+    else cancelIds([id]);
+    return true;
+  }
+
+  function cancelDeck(deck) {
+    cancelIds(
+      groupedIds(
+        (job) =>
+          job.deck === deck ||
+          job.watch === deck ||
+          job.transition?.deck === deck ||
+          job.transition?.fromDeck === deck,
+      ),
+    );
   }
 
   function cancelRamp(deck, param) {
@@ -290,9 +354,17 @@ export function createAutomation({ clock, schedule } = {}) {
           deck: job.deck,
           watch: job.watch,
           when: job.when,
-          remaining: view && typeof view.remaining === "number" ? round3(view.remaining) : null,
+          remaining: job.cancelled
+            ? null
+            : view && typeof view.remaining === "number"
+              ? round3(view.remaining)
+              : null,
         };
         if (job.when === "remaining") item.seconds = job.threshold;
+        if (job.cancelled) {
+          item.cancelled = true;
+          item.reason = job.reason || "拍が分からなくなりました";
+        }
         scheduled.push(item);
         continue;
       }
@@ -340,6 +412,9 @@ export function createAutomation({ clock, schedule } = {}) {
     schedulePlay,
     cancelCrossfade,
     cancelRamp,
+    cancelAll,
+    cancelJob,
+    cancelDeck,
     snapshot,
     pump,
     get size() {

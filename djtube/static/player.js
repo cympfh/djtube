@@ -227,6 +227,14 @@ export function createDeckPlayer(deck, elementId, bus = createAudioBus()) {
       this._filters[band].gain.value = this._eqDb[band];
       return true;
     },
+    mixParam() {
+      if (!this._level) this._ensureGraph();
+      return this._level?.gain || null;
+    },
+    eqParam(band) {
+      if (!this._filters) this._ensureGraph();
+      return this._filters?.[band]?.gain || null;
+    },
     setFilter(unit) {
       this._filterUnit = clampFilterUnit(unit);
       if (!this._ensureGraph() || !this._color) return false;
