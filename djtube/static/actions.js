@@ -7,7 +7,7 @@ import {
 } from "./bpm.js";
 import { EQ_BANDS, clampEqUnit, eqGainDb, eqUnitFromMidi } from "./eq.js";
 import { clampFilterUnit, filterUnitFromMidi } from "./filter.js";
-import { deckGains } from "./gains.js";
+import { deckGains, linearGains } from "./gains.js";
 import { JOG_RELEASE_MS, jogReleaseHear, jogSpinPlan } from "./jogspin.js";
 import { createPlaylistActions, freshPlaylistState, trackSnapshot } from "./playlists.js";
 import { publicPrefix } from "./prefix.js";
@@ -136,18 +136,30 @@ export function createActions(deps) {
     clearTimeout(id);
   }
 
+  function noteControl(control, extra) {
+    const guard = deps.controlGuard;
+    if (!guard || guard.hold) return;
+    guard.hold = true;
+    try {
+      guard.notify?.({ control, ...extra });
+    } finally {
+      guard.hold = false;
+    }
+  }
+
   function applyGains() {
-    const gains = deckGains(state.crossfader);
+    const gains = state.fadeLaw === "linear" ? linearGains(state.crossfader) : deckGains(state.crossfader);
     audios.A.volume = gains.a * (state.decks.A.volume ?? 1);
     audios.B.volume = gains.b * (state.decks.B.volume ?? 1);
   }
 
-  function setVolume(deck, value) {
+  function setVolume(deck, value, preview) {
     const deckState = deckOf(state, deck);
     if (!deckState) return;
+    if (!preview) noteControl("volume", { deck });
     const numeric = Number(value);
     deckState.volume = Math.min(1, Math.max(0, Number.isFinite(numeric) ? numeric : 0));
-    applyGains();
+    if (!preview) applyGains();
     scheduleRender();
   }
 
@@ -172,10 +184,14 @@ export function createActions(deps) {
     setVolume(deck, midi / 127);
   }
 
-  function setCrossfader(value) {
+  function setCrossfader(value, preview) {
+    if (!preview) {
+      noteControl("crossfader");
+      state.fadeLaw = null;
+    }
     const numeric = Number(value);
     state.crossfader = Math.min(1, Math.max(0, Number.isFinite(numeric) ? numeric : 0));
-    applyGains();
+    if (!preview) applyGains();
     scheduleRender();
   }
 
@@ -555,6 +571,7 @@ export function createActions(deps) {
     const deckState = deckOf(state, deck);
     const audio = audios[deck];
     if (!deckState || !track?.id || typeof audio.loadVideo !== "function") return;
+    noteControl("load", { deck });
     deckState.gen += 1;
     stopBpm(deck);
     const gen = deckState.gen;
@@ -1065,14 +1082,17 @@ export function createActions(deps) {
     scheduleRender();
   }
 
-  function setEq(deck, band, value) {
+  function setEq(deck, band, value, preview) {
     const deckState = deckOf(state, deck);
     const audio = audios[deck];
     if (!deckState || !audio || !EQ_BANDS.includes(band)) return;
+    if (!preview) noteControl("eq", { deck, band });
     const unit = clampEqUnit(value);
     deckState.eq[band] = unit;
-    const applied = audio.setEqGain?.(band, eqGainDb(unit));
-    deckState.eqError = applied === false ? "イコライザーを音声に接続できませんでした" : "";
+    if (!preview) {
+      const applied = audio.setEqGain?.(band, eqGainDb(unit));
+      deckState.eqError = applied === false ? "イコライザーを音声に接続できませんでした" : "";
+    }
     scheduleRender();
   }
 

@@ -153,6 +153,136 @@ def _normalize_stream(payload: dict[str, Any]) -> dict[str, Any]:
     return {"on": payload["on"]}
 
 
+_DURATION = "秒数は 0 より大きく 600 以下です"
+_THRESHOLD = "残り秒数は 0 以上 600 以下です"
+_RAMP_PARAMS = {
+    "volume": "volume",
+    "hi": "high",
+    "high": "high",
+    "mid": "mid",
+    "lo": "low",
+    "low": "low",
+}
+
+
+def _span(value: object, message: str, *, allow_zero: bool) -> float:
+    number = _finite(value, message)
+    if number < 0 or number > 600 or (number == 0 and not allow_zero):
+        raise RemoteCommandError(message)
+    return number
+
+
+def _curve(payload: dict[str, Any]) -> str:
+    if "curve" not in payload or payload.get("curve") in (None, ""):
+        return "equal-power"
+    curve = payload.get("curve")
+    if curve not in ("linear", "equal-power"):
+        raise RemoteCommandError("曲線は linear か equal-power です")
+    return str(curve)
+
+
+def _flag(payload: dict[str, Any], name: str, default: bool, message: str) -> bool:
+    if name not in payload or payload.get(name) is None:
+        return default
+    if not isinstance(payload.get(name), bool):
+        raise RemoteCommandError(message)
+    return bool(payload[name])
+
+
+def _normalize_crossfade(payload: dict[str, Any]) -> dict[str, Any]:
+    if "seconds" not in payload:
+        raise RemoteCommandError(_DURATION)
+    args: dict[str, Any] = {
+        "seconds": _span(payload.get("seconds"), _DURATION, allow_zero=False),
+        "curve": _curve(payload),
+    }
+    has_value = "value" in payload
+    has_position = "position" in payload
+    if has_value and has_position:
+        raise RemoteCommandError("クロスフェーダーの指定は一つにしてください")
+    if has_value or has_position:
+        raw = payload.get("value") if has_value else payload.get("position")
+        args["value"] = _unit(raw, "クロスフェーダーは 0 から 1 です")
+    return args
+
+
+def _normalize_ramp(payload: dict[str, Any]) -> dict[str, Any]:
+    deck = _deck(payload)
+    param = payload.get("param")
+    if not isinstance(param, str) or param not in _RAMP_PARAMS:
+        raise RemoteCommandError("音量か hi、mid、lo を指定してください")
+    if "value" not in payload:
+        raise RemoteCommandError("値は 0 から 1 です")
+    if "seconds" not in payload:
+        raise RemoteCommandError(_DURATION)
+    return {
+        "deck": deck,
+        "param": _RAMP_PARAMS[param],
+        "value": _unit(payload.get("value"), "値は 0 から 1 です"),
+        "seconds": _span(payload.get("seconds"), _DURATION, allow_zero=False),
+    }
+
+
+def _normalize_transition(payload: dict[str, Any]) -> dict[str, Any]:
+    if "seconds" not in payload:
+        raise RemoteCommandError(_DURATION)
+    return {
+        "deck": _deck(payload),
+        "seconds": _span(payload.get("seconds"), _DURATION, allow_zero=False),
+        "curve": _curve(payload),
+        "start": _flag(payload, "start", True, "開始は true か false です"),
+        "sync": _flag(payload, "sync", True, "同期は true か false です"),
+        "kill_low": _flag(payload, "kill_low", False, "低音のカットは true か false です"),
+    }
+
+
+def _watch(payload: dict[str, Any], deck: str) -> str:
+    if "watch" not in payload or payload.get("watch") is None:
+        return "B" if deck == "A" else "A"
+    watch = payload.get("watch")
+    if watch not in ("A", "B"):
+        raise RemoteCommandError("見るデッキは A か B です")
+    if watch == deck:
+        raise RemoteCommandError("見るデッキは動かすデッキと別です")
+    return str(watch)
+
+
+def _normalize_cancel(payload: dict[str, Any]) -> dict[str, Any]:
+    has_id = "id" in payload and payload.get("id") not in (None, "")
+    has_deck = "deck" in payload and payload.get("deck") not in (None, "")
+    if has_id and has_deck:
+        raise RemoteCommandError("取り消しは全体か、番号か、デッキのどれかです")
+    if has_id:
+        if not isinstance(payload.get("id"), str):
+            raise RemoteCommandError("操作の番号が違います")
+        return {"id": payload["id"]}
+    if has_deck:
+        return {"deck": _deck(payload)}
+    return {}
+
+
+def _normalize_start_at(payload: dict[str, Any]) -> dict[str, Any]:
+    deck = _deck(payload)
+    bar = payload.get("when") == "bar" or payload.get("bar") is True
+    has_remaining = "seconds" in payload or "remaining" in payload
+    if payload.get("bar") not in (None, True, False) and payload.get("when") != "bar":
+        raise RemoteCommandError("予約は残り時間か小節のどちらかです")
+    if bar and has_remaining:
+        raise RemoteCommandError("予約は残り時間か小節のどちらかです")
+    if not bar and not has_remaining:
+        raise RemoteCommandError("予約は残り時間か小節のどちらかです")
+    watch = _watch(payload, deck)
+    if bar:
+        return {"deck": deck, "watch": watch, "when": "bar"}
+    raw = payload.get("seconds") if "seconds" in payload else payload.get("remaining")
+    return {
+        "deck": deck,
+        "watch": watch,
+        "when": "remaining",
+        "seconds": _span(raw, _THRESHOLD, allow_zero=True),
+    }
+
+
 def _video_source(video: object, url: object) -> str:
     from_video = None
     if video is not None:
@@ -238,6 +368,11 @@ COMMANDS: dict[str, CommandSpec] = {
     "sync": _spec("sync", _normalize_sync),
     "crossfader": _spec("crossfader", _normalize_crossfader),
     "stream": _spec("stream", _normalize_stream),
+    "crossfade": _spec("crossfade", _normalize_crossfade),
+    "ramp": _spec("ramp", _normalize_ramp),
+    "transition": _spec("transition", _normalize_transition),
+    "start_at": _spec("start_at", _normalize_start_at),
+    "cancel": _spec("cancel", _normalize_cancel),
 }
 BUILTIN_COMMANDS = frozenset(COMMANDS)
 

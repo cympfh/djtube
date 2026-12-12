@@ -417,11 +417,54 @@ uv run python -m djtube.remote stream stop
 ### 実装
 
 - `djtube/remote_commands.py` が操作の形を決める。`parse_command` が通した `{op, args}` だけをページへ渡す。新しい操作は `register_command(CommandSpec(name, normalize, timeout))`。名前は `^[a-z][a-z0-9_]{0,31}$`。`timeout` は 0 より大きく 120 秒以下。組み込みの操作は外せない
-- `djtube/remote_hub.py` がセッションと WebSocket と HTTP を持つ。ページからの結果を `ok` と `state` と、あれば `playlists` と `stream` だけに整える。`token` というキーは結果から落とす。`mount_remote` を `create_app` から呼ぶ
+- `djtube/remote_hub.py` がセッションと WebSocket と HTTP を持つ。ページからの結果を `ok` と `state` と、あれば `playlists` と `stream` と `detail` だけに整える。`token` というキーは結果から落とす。`mount_remote` を `create_app` から呼ぶ
 - `djtube/static/remote.js` が印とパネルと、操作の実行である。`createRemoteHandlers` のキーが操作名で、`registerRemoteHandler` で足せる。再生は `actions.play`、一時停止は `actions.pause`、キューは `actions.cue`、停止は一時停止してから `actions.seek`、音量は `setVolume`、テンポは `setRate`、EQ は `setEq`、同期は `syncBeat`、クロスフェーダーは `setCrossfader`、載せるのは `loadTrack`、配信は画面と同じ `start` / `stop`
+- `djtube/static/ramps.js` が時間のかかるフェードと予約の計算である。位置は音声クロックの経過で決まり、遠隔の往復には依存しない
 - `djtube/remote.py` が `python -m djtube.remote` のクライアントである。サーバの中継は import しない
 
-数秒のクロスフェードを足すときは、`crossfade` のような `CommandSpec` を登録し、ブラウザのハンドラで今の `setCrossfader` を時間に沿って呼ぶ。待っているあいだの `timeout` をその秒数より長くする。中継側の分岐は要らない。
+### 時間のかかる操作
+
+`crossfade`、`ramp`、`transition`、`start_at` は受け付けた直後に応答を返す。ページがそのあと自分で進める。進み具合は `state` の `ramps`、`transition`、`scheduled` に出る。`audio_running` は `AudioContext` が `running` のときだけ true。デッキの `remaining` は曲の長さから再生位置を引いた秒である。
+
+時計は `AudioContext.currentTime` である。フェードの音量は `GainNode` の `setValueCurveAtTime`、EQ は `linearRampToValueAtTime` で音声スレッドに置く。画面のスライダーは 20ms の `setInterval` で追う。`requestAnimationFrame` は使わない。タブが隠れて描画が止まっても、音のカーブと予約は進む。コンテキストが止まっているあいだ、予約したカーブは進まない。コンテキストがまだ無いときは値をその場で書き、`audio_running` は false になる。
+
+フェードを取り消したとき、遠隔を切ったとき、期限が切れたとき、上限の 4429 のときは、そのカーブを今の値で止める。`cancelAndHoldAtTime` があるときはそれを使い、無いときは今の値を計算して `cancelScheduledValues` のあとに `setValueAtTime` で書く。`cancelScheduledValues` だけではフェードの前の値へ戻る。画面のスライダーも止めた値に合わせる。次のフェードやランプは、その止めた値から始める。一つの操作を動かすときは、その操作のパラメータだけを消し、別のバンドや別のデッキのカーブは残す。
+
+秒数は 0 より大きく 600 以下。`start_at` の残り時間のしきい値だけ 0 を含む。
+
+`crossfade` は `seconds` と、省略できる `value`（または `position`）と `curve`。`value` を省くと、今の位置が 0.5 より小さいときは 1（B 側）、それ以外は 0（A 側）へ向かう。中央は A 側へ向かう。`curve` の既定は `equal-power`。位置を直線で動かし、ゲインは画面と同じ cos / sin である。`linear` は同じ位置の進みで、ゲインを A = 1 - 位置、B = 位置にする。0 から 1 の半分は両方 0.5 である。終わりのゲインはその曲線の終わりの値で、等パワーへ跳ねない。
+
+新しい `crossfade` と、瞬間の `crossfader` は、走っているクロスフェードと、それに紐づいた `transition` を消す。消したときは、終わる予定だった一時停止はしない。画面のフェーダー、キーボード、MIDI でその操作を動かしたときも同じで、人の操作が残る。`volume` の瞬間操作と新しい音量の `ramp` は、そのデッキの音量ランプだけを消す。`eq` も同じで、そのデッキのそのバンドだけを消す。曲を載せたデッキのジョブは消える。終わるときに新しい曲を止めない。
+
+`cancel` は走っているフェードと予約を消す。引数が無いときは全部、`id` はその番号、`deck` はそのデッキに関わるものだけである。両方は書かない。
+
+`ramp` は `deck`、`param`（`volume` か `hi` / `mid` / `lo`）、`value`、`seconds`。値は 0 から 1 の直線である。
+
+`transition` は次に鳴らす `deck` と `seconds`。既定では `start` と `sync` が true、`kill_low` が false、`curve` が `equal-power`。曲が載っていないデッキは、`start` が false でも 409「デッキに曲が載っていません」で、フェードは始めない。`sync` が true で、そのデッキがまだ同期していないときだけ画面の同期を試す。すでに同期しているデッキをもう一度押して切ることはしない。入れなくても失敗にはしない。`start` が true で、そのデッキが止まっていれば `play` を呼ぶ。拍が揃うのは、同期に入ったときと、同期に入らなかったときの再生開始の吸着である。どちらも今の画面と同じである。そのあと、そのデッキ側（A なら 0、B なら 1）へ `seconds` でクロスフェードする。`kill_low` が true なら、出ていくデッキの LOW を同じ秒数で 0 まで下げ、フェードが終わってそのデッキを止めたときと、途中で取り消したときに、下げ始める前の LOW へ戻す。フェードが最後まで終わったら、出ていくデッキを一時停止する。途中で `crossfader` か `crossfade` が来たら、この一時停止はしない。
+
+`start_at` は動かす `deck` と、見る `watch`（省くと相手のデッキ）。`when` が `bar` なら、予約した瞬間の次の小節の頭（4 拍。今ちょうど小節頭ならその次）を覚えて、再生位置がその位置を超えたら `play` する。サンプルが遅れても、次の小節までは待たない。音声クロックがその時刻を過ぎて、見ているデッキが再生中なら、そこでも始める。BPM か `beatOffset` が無いときと、測っているあいだは予約せず、`detail` に「拍が分からないので予約しませんでした」と書いて 200 を返す。予約のあとで拍が消えたら、その予約は `scheduled` に `cancelled: true` と理由を残して、再生はしない。`when` が `remaining` の `seconds` は聞こえる秒である。曲の残り（`remaining`）をテンポで割った `audible_remaining` がしきい値以下になったら `play` する。すでにそれ以下なら、その場で再生する。長さが分からないときは予約せず、「長さが分からないので予約しませんでした」と書く。見ているデッキが止まっているあいだ、小節までの残りは減らない。
+
+遠隔を切ったとき、セッションの期限が切れたとき、上限で 4429 になったときは、走っているフェードと予約を全部消す。LOW を戻す途中なら、下げ始める前の値へ戻す。
+
+`state.ramps` の要素は `id`、`kind`（`crossfade`、`volume`、`eq`）、クロスフェードなら `from`、`to`、`curve`、それ以外は `deck` と `param`、それに `seconds` と `remaining`。`state.transition` は無いとき `null`。あるときは `deck`（次のデッキ）、`from_deck`、`seconds`、`remaining`、`kill_low`、`curve`。`state.scheduled` は `deck`、`watch`、`when`（`bar` か `remaining`）、`remaining`。残り時間の予約は `seconds` にしきい値を入れる。取り消した予約は `cancelled: true` と `reason` を残す。デッキの `remaining` は曲の秒、`audible_remaining` はそれをテンポで割った聞こえる秒である。
+
+CLI の `wait` はサーバの操作ではない。`state` を `interval` 秒（既定 0.25）ごとに取り、条件を満たすか、`timeout` 秒（既定 3600）を超えるか、セッションが 401 になるまで待つ。残り時間は `audible_remaining`（無ければ `remaining / rate`）と比べる。曲が載っていないデッキはすぐ「デッキに曲が載っていません」で終わる。`--transition` で `audio_running` が false のあいだ移行が残っているときは、「音声が止まっているので移行は進みません」で終わる。502、503、504 と接続の失敗は 4 回まで間を空けて取り直す。超えたら「待ち時間が過ぎました」で終了コード 1。
+
+```bash
+uv run python -m djtube.remote crossfade 8
+uv run python -m djtube.remote crossfade 8 --value 1 --curve linear
+uv run python -m djtube.remote ramp A lo 0 8
+uv run python -m djtube.remote ramp B volume 0.2 4
+uv run python -m djtube.remote transition B 8 --kill-low
+uv run python -m djtube.remote transition A 6 --no-sync --curve linear
+uv run python -m djtube.remote start-at B --watch A --remaining 30
+uv run python -m djtube.remote start-at B --bar
+uv run python -m djtube.remote wait --deck A --remaining 30
+uv run python -m djtube.remote wait --transition
+uv run python -m djtube.remote cancel
+uv run python -m djtube.remote cancel --id 1
+uv run python -m djtube.remote cancel --deck B
+```
 
 ## 開発
 
