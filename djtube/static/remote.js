@@ -754,6 +754,7 @@ export function createRemoteHandlers(deps) {
       const param = args?.param === "volume" ? "volume" : EQ_BANDS[args?.param];
       if (!param) throw new RemoteError("音量か hi、mid、lo を指定してください");
       let audio = false;
+      let drawn = false;
       automation.ramp({
         deck,
         param,
@@ -764,9 +765,13 @@ export function createRemoteHandlers(deps) {
         to: value,
         seconds,
         apply: (next) => {
+          // add() samples once before the curve is armed. Writing gain.value
+          // then runs applyGains and cancels a curve on the other deck.
+          const preview = audio || !drawn;
+          drawn = true;
           holdGuard(() => {
-            if (param === "volume") actions.setVolume(deck, next, audio);
-            else actions.setEq(deck, param, next, audio);
+            if (param === "volume") actions.setVolume(deck, next, preview);
+            else actions.setEq(deck, param, next, preview);
           });
         },
         onCancel: (job) => holdJob(job),

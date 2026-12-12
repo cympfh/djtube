@@ -188,6 +188,105 @@ test("a replacement fade starts from the held gain", async () => {
   close(mixer.state.crossfader, 0.5);
 });
 
+function linked(gain, initial) {
+  const audio = {
+    paused: false,
+    currentTime: 0,
+    duration: 180,
+    playbackRate: 1,
+    _level: initial,
+    play() {
+      this.paused = false;
+    },
+    pause() {
+      this.paused = true;
+    },
+    mixParam: () => gain,
+  };
+  Object.defineProperty(audio, "volume", {
+    get() {
+      return this._level;
+    },
+    set(next) {
+      this._level = next;
+      gain.value = next;
+    },
+  });
+  return audio;
+}
+
+function rampDeck() {
+  const state = freshState();
+  const gainA = createSpecParam(1);
+  const gainB = createSpecParam(1);
+  const audios = { A: linked(gainA, 1), B: linked(gainB, 1) };
+  for (const deck of ["A", "B"]) {
+    state.decks[deck].id = VIDEO;
+    state.decks[deck].title = "tone";
+    state.decks[deck].status = "ready";
+    state.decks[deck].playing = true;
+  }
+  state.crossfader = 0.5;
+  let time = 0;
+  const queued = { fn: null };
+  const automation = createAutomation({
+    clock: () => time,
+    schedule(fn) {
+      queued.fn = fn;
+    },
+  });
+  const controlGuard = { hold: false, notify: null };
+  const actions = createActions({ state, audios, scheduleRender() {}, controlGuard });
+  const handlers = createRemoteHandlers({
+    state,
+    audios,
+    actions,
+    automation,
+    clock: () => time,
+    controlGuard,
+  });
+  return {
+    state,
+    gainA,
+    gainB,
+    handlers,
+    pump() {
+      const fn = queued.fn;
+      queued.fn = null;
+      fn?.();
+    },
+    at(value) {
+      time = value;
+      gainA.clock = value;
+      gainB.clock = value;
+    },
+  };
+}
+
+test("a volume ramp on one deck does not freeze the other deck's curve", async () => {
+  const mixer = rampDeck();
+  const share = mixGains(0.5, "equal-power").a;
+  await mixer.handlers.ramp({ deck: "A", param: "volume", value: 0, seconds: 4 });
+  mixer.at(1);
+  mixer.pump();
+  await mixer.handlers.ramp({ deck: "B", param: "volume", value: 0, seconds: 4 });
+  mixer.at(2);
+  close(mixer.gainA.value, share * 0.5);
+  assert.equal(mixer.gainA.calls.includes("value"), false);
+});
+
+test("starting a volume ramp leaves the other deck's crossfade curve running", async () => {
+  const mixer = rampDeck();
+  await mixer.handlers.crossfade({ seconds: 4, value: 1, curve: "equal-power" });
+  mixer.at(1);
+  mixer.pump();
+  const before = mixer.gainB.calls.length;
+  await mixer.handlers.ramp({ deck: "A", param: "volume", value: 0, seconds: 4 });
+  assert.equal(mixer.gainB.calls.length, before);
+  mixer.at(2);
+  close(mixer.gainB.value, mixGains(0.75, "equal-power").b);
+});
+
 test("an eq command leaves a running crossfade curve alone", async () => {
   const mixer = page();
   await mixer.handlers.crossfade({ seconds: 4, value: 1, curve: "equal-power" });
