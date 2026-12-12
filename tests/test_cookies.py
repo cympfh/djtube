@@ -293,7 +293,7 @@ def test_this_ytdlp_drops_tv_downgraded_only_for_the_cookie_options(tmp_path):
     assert "js_runtimes" not in anonymous
 
     bare = {"quiet": True, "no_warnings": True, "skip_download": True}
-    assert clients_for(bare, authenticated=True) == ["web_embedded", "tv_downgraded", "web"]
+    assert clients_for(bare, authenticated=True) == ["tv_downgraded", "web"]
 
     logged_in = _ytdlp_options(str(cookie))
     assert logged_in["cookiefile"] == str(cookie)
