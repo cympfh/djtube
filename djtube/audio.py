@@ -216,10 +216,12 @@ def failure_needs_cookies(exc: BaseException) -> bool:
 
 
 _LOG_HANDLER = "djtube-audio"
-# Do not pin player_client. With a cookie file, yt-dlp's own default clients
-# return audio-only URLs; web_embedded and web_safari only return storyboards,
-# HLS, and combined format 18. Deno is not on PATH, so a fetch with no cookie
-# file keeps the existing jsless clients.
+# With cookies, ask only for tv_downgraded. It supports cookies and its https
+# formats do not require a GVS PO token. The authenticated default also
+# includes web, whose googlevideo URLs 403 without that token. tv_simply,
+# web_safari, and web_embedded require one too. Deno is not on PATH, so a
+# fetch with no cookie file keeps the existing jsless clients.
+_COOKIE_PLAYER_CLIENTS = ("tv_downgraded",)
 _DENO = Path("/opt/djtube/deno")
 
 
@@ -265,6 +267,7 @@ def _ytdlp_options(cookiefile: str | None) -> dict:
     if not cookiefile:
         return options
     options["cookiefile"] = cookiefile
+    options["extractor_args"] = {"youtube": {"player_client": list(_COOKIE_PLAYER_CLIENTS)}}
     deno = _deno_path()
     if deno:
         options["js_runtimes"] = {"deno": {"path": deno}}
@@ -331,8 +334,24 @@ def resolve_audio(video_id: str, *, extract=_extract, now: float | None = None) 
     headers = _header_subset(fmt.get("http_headers") or info.get("http_headers"))
     source = AudioSource(url=str(fmt["url"]), content_type=content_type, headers=headers)
     _remember(video_id, source, now)
-    _emit(logging.INFO, video_id, path, "success")
+    _emit(logging.INFO, video_id, path, "success", _selection_note(fmt))
     return source
+
+
+def _selection_note(fmt: dict) -> str:
+    from djtube.cookies import current_store
+
+    client = _COOKIE_PLAYER_CLIENTS[0] if current_store().present() else "-"
+    return f"client={client} format={_format_label(fmt.get('format_id'))}"
+
+
+def _format_label(raw: object) -> str:
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        return "-"
+    text = str(raw)
+    if not text or len(text) > 32 or any(mark in text for mark in " \n\r\t/?&=#"):
+        return "-"
+    return text
 
 
 _configure_audio_log()
